@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { useShallow } from 'zustand/react/shallow';
 import { useTimerStore, RustTimerState } from '../store/timerStore';
 import { formatElapsed } from './StopwatchPanel';
 
@@ -23,26 +22,27 @@ interface Props {
 export const RunningStrip: React.FC<Props> = ({
   soonestTimer, timerCount, showTimers, showStopwatch, formatClock, onOpenTimers, onOpenStopwatch,
 }) => {
-  const sw = useTimerStore(useShallow((s) => ({
-    running: s.stopwatch.running,
-    paused: s.stopwatch.paused,
-    startedAt: s.stopwatch.startedAt,
-    accumulatedMs: s.stopwatch.accumulatedMs,
-  })));
-  const stopwatchActive = showStopwatch && (sw.running || sw.paused);
+  const stopwatches = useTimerStore((s) => s.stopwatches);
+  const activeStopwatches = stopwatches.filter((sw) => sw.running || sw.paused);
+  const stopwatchActive = showStopwatch && activeStopwatches.length > 0;
+  const anyRunning = activeStopwatches.some((sw) => sw.running);
+  const featured = activeStopwatches.find((sw) => sw.running) ?? activeStopwatches[0] ?? null;
 
   // The stopwatch only ticks while its panel is mounted, so derive the elapsed
   // time here from its start time instead of relying on the store's copy.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!stopwatchActive || !sw.running) return;
+    if (!stopwatchActive || !anyRunning) return;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [stopwatchActive, sw.running]);
+  }, [stopwatchActive, anyRunning]);
 
-  const elapsedMs = sw.running && sw.startedAt
-    ? sw.accumulatedMs + (now - new Date(sw.startedAt).getTime())
-    : sw.accumulatedMs;
+  const elapsedMs = featured
+    ? featured.running && featured.startedAt
+      ? featured.accumulatedMs + (now - new Date(featured.startedAt).getTime())
+      : featured.accumulatedMs
+    : 0;
 
   return (
     <>
@@ -58,11 +58,13 @@ export const RunningStrip: React.FC<Props> = ({
           <span className="running-strip-hint">view ›</span>
         </button>
       )}
-      {stopwatchActive && (
+      {stopwatchActive && featured && (
         <button className="running-strip running-strip--stopwatch" onClick={onOpenStopwatch}>
-          <span className={`running-strip-dot${sw.paused ? ' running-strip-dot--paused' : ''}`} />
+          <span className={`running-strip-dot${!anyRunning ? ' running-strip-dot--paused' : ''}`} />
           <span className="running-strip-name">
-            ⏱ Stopwatch{sw.paused ? ' · paused' : ''}
+            {activeStopwatches.length > 1
+              ? `⏱ ${activeStopwatches.length} stopwatches${anyRunning ? '' : ' · paused'}`
+              : `⏱ ${featured.label || 'Stopwatch'}${featured.paused ? ' · paused' : ''}`}
           </span>
           <span className="running-strip-time">{formatElapsed(Math.max(0, elapsedMs))}</span>
           <span className="running-strip-hint">view ›</span>

@@ -7,7 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   useTimerStore, HistoryItem, Stats, Settings, Sequence, CustomSound, DEFAULT_SETTINGS,
-  initTimerListeners, StopwatchSession, RustTimerState, TimerKind, PresetKey, presetKind, slotKeyOf,
+  initTimerListeners, StopwatchSession, StopwatchState, RustTimerState, TimerKind, PresetKey, presetKind, slotKeyOf,
 } from './store/timerStore';
 import { getCircadianHour } from './utils/circadian';
 
@@ -57,7 +57,7 @@ function formatClock(s: number) {
 /** Keys written to the on-disk store, and the state changes that should trigger a save. */
 const PERSISTED_KEYS = [
   'history', 'stats', 'settings', 'sequences',
-  'customSounds', 'stopwatchSessions', 'stopwatch',
+  'customSounds', 'stopwatchSessions', 'stopwatches',
 ] as const;
 
 function App() {
@@ -142,10 +142,11 @@ function App() {
         const sequences         = (await s.get<Sequence[]>('sequences'))       ?? [];
         const customSounds      = (await s.get<CustomSound[]>('customSounds')) ?? [];
         const stopwatchSessions = (await s.get<StopwatchSession[]>('stopwatchSessions')) ?? [];
-        const stopwatch         = await s.get<ReturnType<typeof useTimerStore.getState>['stopwatch']>('stopwatch');
+        const stopwatches       = await s.get<StopwatchState[]>('stopwatches');
+        const legacyStopwatch   = stopwatches ? undefined : await s.get<Omit<StopwatchState, 'id' | 'label'>>('stopwatch');
         hydrate({
           history, stats, sequences, customSounds, stopwatchSessions,
-          ...(stopwatch ? { stopwatch } : {}),
+          ...(stopwatches ? { stopwatches } : legacyStopwatch ? { stopwatch: legacyStopwatch } : {}),
           ...(settings ? { settings: { ...DEFAULT_SETTINGS, ...settings } } : {}),
         });
       } catch (e) {

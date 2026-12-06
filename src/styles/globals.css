@@ -839,6 +839,115 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   box-shadow: 0 6px 26px rgba(0, 230, 138, 0.6), 0 0 40px rgba(0, 240, 255, 0.2);
 }
 
+.swp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.swp-new-card {
+  padding: 12px 14px;
+  margin-bottom: 0;
+}
+
+.swp-new-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.swp-new-input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(0, 240, 255, 0.2);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--pale-cyan);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.swp-new-input::placeholder { color: rgba(207, 245, 255, 0.35); }
+.swp-new-input:focus {
+  border-color: rgba(0, 240, 255, 0.55);
+  background: rgba(0, 240, 255, 0.05);
+}
+
+.swp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.swp-card {
+  padding: 14px 16px;
+  margin-bottom: 0;
+}
+
+.swp-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.swp-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 6px;
+  color: var(--pale-cyan);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.swp-card-title:hover {
+  background: rgba(0, 240, 255, 0.08);
+}
+
+.swp-edit-hint {
+  font-size: 11px;
+  opacity: 0.35;
+}
+.swp-card-title:hover .swp-edit-hint { opacity: 0.75; }
+
+.swp-label-edit {
+  flex: 1;
+  min-width: 0;
+  background: rgba(0, 240, 255, 0.08);
+  border: 1px solid rgba(0, 240, 255, 0.45);
+  border-radius: 6px;
+  padding: 3px 8px;
+  color: var(--pale-cyan);
+  font-size: 14px;
+  font-weight: 600;
+  outline: none;
+}
+
+.swp-status {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--cyan-glow);
+  white-space: nowrap;
+}
+.swp-status--paused {
+  color: #f5c842;
+}
+
+.swp-clock--compact {
+  font-size: 2.3rem;
+  letter-spacing: 4px;
+  padding: 2px 0;
+}
+
 
 .swp-sessions-header {
   display: flex;

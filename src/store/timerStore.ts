@@ -8,6 +8,18 @@ import { playCompletionSound } from '../audio/soundPlayer';
 
 export type TimerPhase = 'Idle' | 'Running' | 'Paused' | 'Complete';
 
+/** An active (running or paused) count-up timer / stopwatch. */
+export interface StopwatchState {
+  id: string;
+  label: string;
+  running: boolean;          // actively counting
+  paused: boolean;           // frozen mid-session
+  startedAt: string | null;        // ISO — start of the CURRENT running segment
+  sessionStartedAt: string | null; // ISO — start of the whole session (saved to record)
+  accumulatedMs: number;     // ms from segments before the current one
+  elapsedMs: number;         // live display value
+}
+
 /** A completed stopwatch session, appended to the log. */
 export interface StopwatchSession {
   id: string;
@@ -238,14 +250,7 @@ interface TimerStore {
   toast: string | null;
 
   // ── Stopwatch state ──
-  stopwatch: {
-    running: boolean;          // actively counting
-    paused: boolean;           // frozen mid-session
-    startedAt: string | null;        // ISO — start of the CURRENT running segment
-    sessionStartedAt: string | null; // ISO — start of the whole session (saved to record)
-    accumulatedMs: number;     // ms from segments before the current one
-    elapsedMs: number;         // live display value
-  };
+  stopwatches: StopwatchState[];
   stopwatchSessions: StopwatchSession[];
 
   // ── Engine actions ── (all keyed by slot id — see slotKeyOf())
@@ -292,13 +297,14 @@ interface TimerStore {
   hydrate: (data: Partial<TimerStore>) => void;
 
   // ── Stopwatch actions ──
-  startStopwatch: () => void;
-  pauseStopwatch: () => void;
-  resumeStopwatch: () => void;
-  tickStopwatch: () => void;
-  stopStopwatch: (label: string) => void;
-  /** Abandon the current stopwatch run without recording a session. */
-  discardStopwatch: () => void;
+  startStopwatch: (label?: string) => string;
+  renameStopwatch: (id: string, label: string) => void;
+  pauseStopwatch: (id: string) => void;
+  resumeStopwatch: (id: string) => void;
+  tickStopwatches: () => void;
+  stopStopwatch: (id: string, label?: string) => void;
+  /** Abandon a stopwatch run without recording a session. */
+  discardStopwatch: (id: string) => void;
   deleteStopwatchSession: (id: string) => void;
   updateStopwatchSessionLabel: (id: string, label: string) => void;
   clearStopwatchSessions: () => void;
@@ -377,15 +383,6 @@ async function notify(title: string, body: string): Promise<void> {
   }
 }
 
-const IDLE_STOPWATCH: TimerStore['stopwatch'] = {
-  running: false,
-  paused: false,
-  startedAt: null,
-  sessionStartedAt: null,
-  accumulatedMs: 0,
-  elapsedMs: 0,
-};
-
 // ─── Store creation ───────────────────────────────────────────────────────────
 
 export const useTimerStore = create<TimerStore>((set, get) => ({
@@ -401,7 +398,7 @@ export const useTimerStore = create<TimerStore>((set, get) => ({
   toast: null,
 
   // Stopwatch state
-  stopwatch: IDLE_STOPWATCH,
+  stopwatches: [],
   stopwatchSessions: [],
 
   // ── Engine actions ──────────────────────────────────────────────────────────
@@ -692,9 +689,8 @@ export const useTimerStore = create<TimerStore>((set, get) => ({
       // A stopwatch persisted mid-run comes back *paused* at the elapsed value it
       // had when the app closed. Letting it stay "running" would bill all the
       // time the app wasn't even open to the session.
-      const sw = data.stopwatch;
-      const stopwatch = sw
-        ? sw.running && sw.startedAt
+      const pauseIfRunning = (sw: StopwatchState): StopwatchState =>
+        sw.running && sw.startedAt
           ? {
               ...sw,
               running: false,
@@ -702,83 +698,94 @@ export const useTimerStore = create<TimerStore>((set, get) => ({
               startedAt: null,
               accumulatedMs: sw.elapsedMs,
             }
-          : sw
-        : s.stopwatch;
+          : sw;
+
+      const legacy = (data as { stopwatch?: Omit<StopwatchState, 'id' | 'label'> }).stopwatch;
+      let stopwatches = s.stopwatches;
+      if (Array.isArray(data.stopwatches)) {
+        stopwatches = data.stopwatches.map(pauseIfRunning);
+      } else if (legacy && (legacy.running || legacy.paused)) {
+        stopwatches = [pauseIfRunning({ id: crypto.randomUUID(), label: '', ...legacy })];
+      }
 
       return {
         ...s,
         ...data,
-        stopwatch,
+        stopwatches,
         stopwatchSessions: data.stopwatchSessions ?? s.stopwatchSessions,
       };
     }),
 
   // ── Stopwatch actions ────────────────────────────────────────────────────────
 
-  startStopwatch: () => {
+  startStopwatch: (label) => {
+    const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    set({
-      stopwatch: {
-        running: true,
-        paused: false,
-        startedAt: now,
-        sessionStartedAt: now,
-        accumulatedMs: 0,
-        elapsedMs: 0,
-      },
-    });
+    const next: StopwatchState = {
+      id,
+      label: label?.trim() ?? '',
+      running: true,
+      paused: false,
+      startedAt: now,
+      sessionStartedAt: now,
+      accumulatedMs: 0,
+      elapsedMs: 0,
+    };
+    set((s) => ({ stopwatches: [...s.stopwatches, next] }));
+    return id;
   },
 
-  pauseStopwatch: () =>
-    set((s) => {
-      if (!s.stopwatch.running) return s;
-      const extra = s.stopwatch.startedAt
-        ? Date.now() - new Date(s.stopwatch.startedAt).getTime()
-        : 0;
-      const accumulated = s.stopwatch.accumulatedMs + extra;
-      return {
-        stopwatch: {
-          ...s.stopwatch,
+  renameStopwatch: (id, label) =>
+    set((s) => ({
+      stopwatches: s.stopwatches.map((sw) =>
+        sw.id === id ? { ...sw, label: label.trim() } : sw
+      ),
+    })),
+
+  pauseStopwatch: (id) =>
+    set((s) => ({
+      stopwatches: s.stopwatches.map((sw) => {
+        if (sw.id !== id || !sw.running) return sw;
+        const extra = sw.startedAt ? Date.now() - new Date(sw.startedAt).getTime() : 0;
+        const accumulated = sw.accumulatedMs + extra;
+        return {
+          ...sw,
           running: false,
           paused: true,
           startedAt: null,
           accumulatedMs: accumulated,
           elapsedMs: accumulated,
-        },
-      };
-    }),
+        };
+      }),
+    })),
 
-  resumeStopwatch: () =>
+  resumeStopwatch: (id) =>
+    set((s) => ({
+      stopwatches: s.stopwatches.map((sw) =>
+        sw.id === id && sw.paused
+          ? { ...sw, running: true, paused: false, startedAt: new Date().toISOString() }
+          : sw
+      ),
+    })),
+
+  tickStopwatches: () =>
     set((s) => {
-      if (!s.stopwatch.paused) return s;
+      if (!s.stopwatches.some((sw) => sw.running && sw.startedAt)) return s;
+      const now = Date.now();
       return {
-        stopwatch: {
-          ...s.stopwatch,
-          running: true,
-          paused: false,
-          startedAt: new Date().toISOString(),
-        },
+        stopwatches: s.stopwatches.map((sw) =>
+          sw.running && sw.startedAt
+            ? { ...sw, elapsedMs: sw.accumulatedMs + (now - new Date(sw.startedAt).getTime()) }
+            : sw
+        ),
       };
     }),
 
-  tickStopwatch: () =>
+  stopStopwatch: (id, label) =>
     set((s) => {
-      if (!s.stopwatch.running || !s.stopwatch.startedAt) return s;
-      return {
-        stopwatch: {
-          ...s.stopwatch,
-          elapsedMs:
-            s.stopwatch.accumulatedMs +
-            (Date.now() - new Date(s.stopwatch.startedAt).getTime()),
-        },
-      };
-    }),
-
-  stopStopwatch: (label) =>
-    set((s) => {
-      const sw = s.stopwatch;
+      const sw = s.stopwatches.find((item) => item.id === id);
       // Allow stopping from either running or paused state
-      if (!sw.running && !sw.paused) return s;
+      if (!sw || (!sw.running && !sw.paused)) return s;
       const endedAt = new Date().toISOString();
       // Measure from the clock rather than reusing elapsedMs, which is only as
       // fresh as the last 250ms tick and would round the session short.
@@ -787,18 +794,21 @@ export const useTimerStore = create<TimerStore>((set, get) => ({
         : sw.elapsedMs;
       const session: StopwatchSession = {
         id: crypto.randomUUID(),
-        label,
+        label: (label ?? sw.label).trim() || 'Session',
         startedAt: sw.sessionStartedAt ?? sw.startedAt ?? endedAt,
         endedAt,
         durationMs: Math.max(0, durationMs),
       };
       return {
-        stopwatch: IDLE_STOPWATCH,
+        stopwatches: s.stopwatches.filter((item) => item.id !== id),
         stopwatchSessions: [...s.stopwatchSessions, session],
       };
     }),
 
-  discardStopwatch: () => set({ stopwatch: IDLE_STOPWATCH }),
+  discardStopwatch: (id) =>
+    set((s) => ({
+      stopwatches: s.stopwatches.filter((sw) => sw.id !== id),
+    })),
 
   deleteStopwatchSession: (id) =>
     set((s) => ({
