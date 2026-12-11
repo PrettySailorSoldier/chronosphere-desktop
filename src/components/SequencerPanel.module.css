@@ -763,3 +763,102 @@
   .editorSection { grid-area: editor; border-top: none; padding-top: 0; }
   .phaseList     { max-height: 420px; }
 }
+
+/* ── Import / export ── */
+.barActions {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.saveBtnActive {
+  border-color: rgba(147, 51, 234, 0.75);
+  background: rgba(147, 51, 234, 0.22);
+  color: #fff;
+}
+
+.importBox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 10px;
+  border: 1px solid rgba(147, 51, 234, 0.3);
+  border-radius: 10px;
+  background: rgba(147, 51, 234, 0.05);
+}
+
+.importTextarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 110px;
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(147, 51, 234, 0.3);
+  border-radius: 6px;
+  color: rgba(207, 245, 255, 0.9);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 7px 9px;
+  outline: none;
+  transition: border-color 0.18s;
+}
+
+.importTextarea:focus { border-color: rgba(147, 51, 234, 0.7); }
+.importTextarea::placeholder { color: rgba(207, 245, 255, 0.3); }
+
+.importPreview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.importSummary,
+.importSeqLine {
+  font-size: 11px;
+  color: rgba(207, 245, 255, 0.7);
+}
+
+.importSummary strong,
+.importSeqLine strong { color: rgba(207, 245, 255, 0.95); font-weight: 600; }
+
+.importChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 84px;
+  overflow-y: auto;
+}
+
+.importChip {
+  font-size: 10px;
+  padding: 2px 7px;
+  border: 1px solid;
+  border-radius: 10px;
+  color: rgba(207, 245, 255, 0.85);
+  white-space: nowrap;
+}
+
+.importChipDur {
+  font-size: 10px;
+  color: rgba(207, 245, 255, 0.45);
+}
+
+.importProblems {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: rgba(251, 191, 36, 0.85);
+}
+
+.importActions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.importSpacer { flex: 1; }

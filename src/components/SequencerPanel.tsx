@@ -1,4 +1,4 @@
-import { useEffect, useRef, useCallback, useState } from 'react';
+import { useEffect, useRef, useCallback, useMemo, useState } from 'react';
 import { load } from '@tauri-apps/plugin-store';
 import { listen } from '@tauri-apps/api/event';
 import { useShallow } from 'zustand/react/shallow';
@@ -6,6 +6,7 @@ import {
   useTimerStore, ResolvedStep, Sequence, CustomStep, PhaseType, StepKey, Settings,
   isCustomStep, sequenceStepLabel, sequenceStepSeconds,
 } from '../store/timerStore';
+import { parseSequenceImport, phasesToText, formatDurationText, ImportedPhase } from '../utils/sequenceImport';
 import styles from './SequencerPanel.module.css';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -150,7 +151,7 @@ const PRESET_TYPES: Record<StepKey, PhaseType> = {
  * fixed, with the tone and phase type baked in — the sequence then plays the
  * same from Flow Sequences as it does here, and reloads looking the same.
  */
-function toSavedSteps(phases: Phase[]): CustomStep[] {
+function toSavedSteps(phases: ImportedPhase[]): CustomStep[] {
   return phases.map((p, i) => ({
     label: p.label.trim() || `Phase ${i + 1}`,
     seconds: p.durationSeconds,
@@ -158,6 +159,35 @@ function toSavedSteps(phases: Phase[]): CustomStep[] {
     type: p.type,
   }));
 }
+
+/**
+ * Add a saved sequence, or replace the one already saved under the same name
+ * (case-insensitive) so re-saving doesn't pile up near-duplicates.
+ */
+function upsertByName(list: Sequence[], name: string, phases: ImportedPhase[], loop: boolean): { list: Sequence[]; updated: boolean } {
+  const existing = list.find(s => s.name.trim().toLowerCase() === name.toLowerCase());
+  const saved: Sequence = {
+    id:    existing?.id ?? `${Date.now().toString()}-${genId()}`,
+    name,
+    steps: toSavedSteps(phases),
+    loop,
+  };
+  return {
+    list: existing ? list.map(s => s.id === existing.id ? saved : s) : [...list, saved],
+    updated: !!existing,
+  };
+}
+
+const IMPORT_PLACEHOLDER = `One phase per line, e.g.
+
+# Morning Routine
+Warm up 5m
+Focus 25m x4
+Break 5
+Lunch 1h [break]
+loop
+
+Or open a .txt / .csv / .json file.`;
 
 /** A saved sequence → editable phases. Preset steps take today's preset lengths. */
 function fromSavedSequence(seq: Sequence, settings: Settings): Phase[] {
@@ -211,6 +241,9 @@ export function SequencerPanel() {
   const [expandedEditId, setExpandedEditId] = useState<string | null>(null);
   /** Name typed into the save box; null while the box is closed. */
   const [saveDraft,     setSaveDraft]     = useState<string | null>(null);
+  /** Text in the import box; null while the box is closed. */
+  const [importText,    setImportText]    = useState<string | null>(null);
+  const importFileRef = useRef<HTMLInputElement | null>(null);
 
   // ── Refs ────────────────────────────────────────────────────────────────────
   const storeRef     = useRef<Awaited<ReturnType<typeof load>> | null>(null);
@@ -451,28 +484,95 @@ export function SequencerPanel() {
     const name = (saveDraft ?? '').trim();
     if (!name) return;
     const store = useTimerStore.getState();
-    const steps = toSavedSteps(phasesRef.current);
-    if (steps.length === 0) { store.showToast('Add at least one phase first'); return; }
+    if (phasesRef.current.length === 0) { store.showToast('Add at least one phase first'); return; }
 
-    // Re-saving under an existing name updates that sequence in place instead of
-    // piling up near-duplicates every time the user tweaks and saves again.
-    const existing = store.sequences.find(s => s.name.trim().toLowerCase() === name.toLowerCase());
-    const saved: Sequence = {
-      id:    existing?.id ?? Date.now().toString(),
-      name,
-      steps,
-      loop:  loopRef.current,
-    };
-    store.setSequences(existing
-      ? store.sequences.map(s => s.id === existing.id ? saved : s)
-      : [...store.sequences, saved]);
+    const { list, updated } = upsertByName(store.sequences, name, phasesRef.current, loopRef.current);
+    store.setSequences(list);
 
     savedNameRef.current = name;
     setSavedName(name);
     saveToStore(phasesRef.current);
     setSaveDraft(null);
-    store.showToast(existing ? `Updated "${name}" ✓` : `Saved "${name}" ✓`);
+    store.showToast(updated ? `Updated "${name}" ✓` : `Saved "${name}" ✓`);
   }, [saveDraft, saveToStore]);
+
+  // ── Import / export ───────────────────────────────────────────────────────────
+  const importResult = useMemo(
+    () => (importText === null ? null : parseSequenceImport(importText)),
+    [importText],
+  );
+
+  const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // let the same file be picked again after editing it
+    if (!file) return;
+    try {
+      setImportText(await file.text());
+    } catch (err) {
+      console.warn('Sequencer import: could not read file', err);
+      useTimerStore.getState().showToast(`Could not read ${file.name}`);
+    }
+  }, []);
+
+  /** Load the single imported sequence into the editor, replacing or appending. */
+  const handleImportApply = useCallback((mode: 'replace' | 'append') => {
+    const seq = importResult?.sequences[0];
+    if (!seq) return;
+    const store = useTimerStore.getState();
+    const incoming: Phase[] = seq.phases.map(p => ({ ...p, id: genId() }));
+
+    if (mode === 'replace') {
+      // Like a template: replacing the list ends any run built on the old one.
+      if (activeIdxRef.current !== null) {
+        if (!window.confirm('Replacing the phases will stop the running sequence. Continue?')) return;
+        void store.stop(SEQUENCER_ID);
+      }
+      loopRef.current      = seq.loop;
+      savedNameRef.current = seq.name;
+      setLoop(seq.loop);
+      setSavedName(seq.name);
+      setIsComplete(false);
+      setPhases(incoming);
+      saveToStore(incoming);
+    } else {
+      // Appending after the last phase leaves the running step indices intact.
+      setPhases(prev => {
+        const next = [...prev, ...incoming];
+        saveToStore(next);
+        return next;
+      });
+    }
+    setImportText(null);
+    store.showToast(`Imported ${incoming.length} phase${incoming.length === 1 ? '' : 's'} ✓`);
+  }, [importResult, saveToStore]);
+
+  /** Several `# Name` sections at once — save each straight to Saved sequences. */
+  const handleImportSaveAll = useCallback(() => {
+    const seqs = importResult?.sequences ?? [];
+    if (seqs.length === 0) return;
+    const store = useTimerStore.getState();
+    let list = store.sequences;
+    let updatedCount = 0;
+    seqs.forEach((seq, i) => {
+      const r = upsertByName(list, seq.name || `Imported ${i + 1}`, seq.phases, seq.loop);
+      list = r.list;
+      if (r.updated) updatedCount++;
+    });
+    store.setSequences(list);
+    setImportText(null);
+    store.showToast(`Saved ${seqs.length} sequences${updatedCount ? ` (${updatedCount} updated)` : ''} ✓`);
+  }, [importResult]);
+
+  const handleCopyText = useCallback(async () => {
+    const store = useTimerStore.getState();
+    try {
+      await navigator.clipboard.writeText(phasesToText(savedNameRef.current, phasesRef.current, loopRef.current));
+      store.showToast('Copied phases as text ✓');
+    } catch (e) {
+      console.warn('Sequencer copy failed', e);
+      store.showToast('Could not copy to clipboard');
+    }
+  }, []);
 
   const handleLoadSaved = useCallback((seq: Sequence) => {
     const store = useTimerStore.getState();
@@ -753,14 +853,32 @@ export function SequencerPanel() {
           </button>
 
           {saveDraft === null ? (
-            <button
-              className={styles.saveBtn}
-              onClick={() => setSaveDraft(savedName)}
-              disabled={phases.length === 0}
-              title="Save these phases as a named sequence"
-            >
-              💾 Save sequence
-            </button>
+            <div className={styles.barActions}>
+              <button
+                className={[styles.saveBtn, importText !== null ? styles.saveBtnActive : ''].filter(Boolean).join(' ')}
+                onClick={() => setImportText(prev => prev === null ? '' : null)}
+                aria-expanded={importText !== null}
+                title="Paste a list of phases or open a file"
+              >
+                📥 Import
+              </button>
+              <button
+                className={styles.saveBtn}
+                onClick={handleCopyText}
+                disabled={phases.length === 0}
+                title="Copy these phases as text — edit anywhere, then import them back"
+              >
+                📋 Copy
+              </button>
+              <button
+                className={styles.saveBtn}
+                onClick={() => setSaveDraft(savedName)}
+                disabled={phases.length === 0}
+                title="Save these phases as a named sequence"
+              >
+                💾 Save
+              </button>
+            </div>
           ) : (
             <div className={styles.saveForm}>
               <input
@@ -788,6 +906,107 @@ export function SequencerPanel() {
             </div>
           )}
         </div>
+
+        {/* ── Import box ── */}
+        {importText !== null && importResult && (
+          <div className={styles.importBox}>
+            <textarea
+              className={styles.importTextarea}
+              value={importText}
+              onChange={e => setImportText(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Escape') setImportText(null); }}
+              placeholder={IMPORT_PLACEHOLDER}
+              spellCheck={false}
+              rows={7}
+              autoFocus
+            />
+
+            {/* Preview of what will be imported */}
+            {importResult.sequences.length === 1 && (
+              <div className={styles.importPreview}>
+                <div className={styles.importSummary}>
+                  {importResult.sequences[0].name && <strong>{importResult.sequences[0].name} · </strong>}
+                  {importResult.sequences[0].phases.length} phase{importResult.sequences[0].phases.length === 1 ? '' : 's'}
+                  {' · '}
+                  {formatDurationText(importResult.sequences[0].phases.reduce((a, p) => a + p.durationSeconds, 0))}
+                  {importResult.sequences[0].loop ? ' · 🔁 loops' : ''}
+                </div>
+                <div className={styles.importChips}>
+                  {importResult.sequences[0].phases.slice(0, 40).map((p, i) => (
+                    <span key={i} className={styles.importChip} style={{ borderColor: `${TYPE_COLORS[p.type]}99`, background: `${TYPE_COLORS[p.type]}1a` }}>
+                      {p.label} <span className={styles.importChipDur}>{fmtDuration(p.durationSeconds)}</span>
+                    </span>
+                  ))}
+                  {importResult.sequences[0].phases.length > 40 && (
+                    <span className={styles.importChipDur}>+{importResult.sequences[0].phases.length - 40} more</span>
+                  )}
+                </div>
+              </div>
+            )}
+            {importResult.sequences.length > 1 && (
+              <div className={styles.importPreview}>
+                <div className={styles.importSummary}>{importResult.sequences.length} sequences found:</div>
+                {importResult.sequences.map((s, i) => (
+                  <div key={i} className={styles.importSeqLine}>
+                    {s.loop ? '🔁 ' : ''}<strong>{s.name || `Imported ${i + 1}`}</strong>
+                    {' — '}{s.phases.length} phases · {formatDurationText(s.phases.reduce((a, p) => a + p.durationSeconds, 0))}
+                    {sequences.some(x => x.name.trim().toLowerCase() === (s.name || `Imported ${i + 1}`).toLowerCase()) && (
+                      <span className={styles.importChipDur}> (replaces saved)</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {importResult.problems.length > 0 && (
+              <ul className={styles.importProblems}>
+                {importResult.problems.slice(0, 6).map((p, i) => <li key={i}>{p}</li>)}
+                {importResult.problems.length > 6 && <li>…and {importResult.problems.length - 6} more</li>}
+              </ul>
+            )}
+
+            <div className={styles.importActions}>
+              <input
+                ref={importFileRef}
+                type="file"
+                accept=".txt,.csv,.tsv,.md,.json,text/plain,application/json"
+                onChange={handleImportFile}
+                hidden
+              />
+              <button className={styles.saveBtn} onClick={() => importFileRef.current?.click()}>
+                📂 Open file…
+              </button>
+              <span className={styles.importSpacer} />
+              {importResult.sequences.length > 1 ? (
+                <button className={styles.saveBtn} onClick={handleImportSaveAll}>
+                  💾 Save all {importResult.sequences.length}
+                </button>
+              ) : (
+                <>
+                  <button
+                    className={styles.saveBtn}
+                    onClick={() => handleImportApply('append')}
+                    disabled={importResult.sequences.length === 0}
+                    title="Add these after the current phases"
+                  >
+                    Append
+                  </button>
+                  <button
+                    className={styles.saveBtn}
+                    onClick={() => handleImportApply('replace')}
+                    disabled={importResult.sequences.length === 0}
+                    title="Replace the current phases with these"
+                  >
+                    Replace phases
+                  </button>
+                </>
+              )}
+              <button className={styles.saveCancelBtn} onClick={() => setImportText(null)} title="Close (Esc)">
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className={styles.sectionLabel}>Phases</div>
 
