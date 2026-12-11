@@ -862,3 +862,206 @@
 }
 
 .importSpacer { flex: 1; }
+
+/* ── Real-clock plan ── */
+.planBar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 14px;
+  padding: 9px 10px;
+  border: 1px solid rgba(0, 240, 255, 0.16);
+  border-radius: 10px;
+  background: rgba(0, 240, 255, 0.03);
+}
+
+.planRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.planModes {
+  display: inline-flex;
+  border: 1px solid rgba(180, 100, 220, 0.25);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.planModeBtn {
+  padding: 5px 8px;
+  border: none;
+  background: none;
+  color: rgba(207, 245, 255, 0.5);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s;
+}
+
+.planModeBtn + .planModeBtn { border-left: 1px solid rgba(180, 100, 220, 0.2); }
+.planModeBtn:hover { color: rgba(207, 245, 255, 0.9); }
+
+.planModeBtnOn {
+  background: rgba(147, 51, 234, 0.25);
+  color: #fff;
+}
+
+.planSummary {
+  font-size: 11.5px;
+  color: rgba(207, 245, 255, 0.75);
+  line-height: 1.4;
+}
+
+.planSummaryOk   { color: rgba(134, 239, 172, 0.9); }
+.planSummaryLate { color: rgba(252, 165, 165, 0.95); }
+
+.planOptionsToggle { margin-left: auto; font-size: 11px; }
+
+.planOptions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.planOption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: rgba(207, 245, 255, 0.7);
+}
+
+.planHint {
+  font-size: 10px;
+  line-height: 1.45;
+  color: rgba(207, 245, 255, 0.4);
+}
+
+.loopToggle:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Time + day picker */
+.clockInput {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.clockInputTime,
+.clockInputDay {
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(147, 51, 234, 0.3);
+  border-radius: 6px;
+  color: rgba(207, 245, 255, 0.9);
+  font-size: 11.5px;
+  font-family: inherit;
+  padding: 4px 6px;
+  outline: none;
+  color-scheme: dark;
+}
+
+.clockInputTime:focus,
+.clockInputDay:focus { border-color: rgba(147, 51, 234, 0.7); }
+.clockInputDay:disabled { opacity: 0.4; }
+
+/* "Did you mean…?" */
+.timeCheck {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 9px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.07);
+}
+
+.timeCheckHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(251, 191, 36, 0.95);
+}
+
+.timeCheckItem {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.timeCheckText {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: rgba(207, 245, 255, 0.8);
+}
+
+.timeCheckText strong { color: rgba(207, 245, 255, 0.95); font-weight: 600; }
+
+.timeCheckActions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+/* Phase row: label with times + deadline underneath */
+.phaseRowMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.phaseRowMain .phaseRowLabel { flex: none; }
+
+.phaseRowMeta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.phaseRowTime {
+  font-size: 10px;
+  font-family: monospace;
+  color: rgba(0, 240, 255, 0.55);
+}
+
+.deadlineChip {
+  font-size: 10px;
+  padding: 0 6px;
+  border-radius: 8px;
+  border: 1px solid;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deadlineOk {
+  color: rgba(134, 239, 172, 0.9);
+  border-color: rgba(134, 239, 172, 0.3);
+  background: rgba(134, 239, 172, 0.06);
+}
+
+.deadlineLate {
+  color: rgba(252, 165, 165, 0.95);
+  border-color: rgba(252, 165, 165, 0.4);
+  background: rgba(252, 165, 165, 0.08);
+}
+
+.deadlineRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}

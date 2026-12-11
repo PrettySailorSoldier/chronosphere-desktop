@@ -63,6 +63,8 @@ export interface CustomStep {
   sound?: string;
   /** Sequencer colour/tone category, kept so a saved sequence reloads as it was built. */
   type?: PhaseType;
+  /** Deadline as a time of day, "HH:MM" 24h ("24:00" = midnight tonight). The day is picked when loaded. */
+  by?: string;
 }
 
 export type PhaseType = 'work' | 'break' | 'transition';
@@ -137,6 +139,10 @@ export interface Sequence {
   name: string;
   steps: SequenceStep[];
   loop: boolean;
+  /** Real-clock plan from the sequencer: start now, start at a time, or finish by a time ("HH:MM"). */
+  plan?: { mode: 'now' | 'start' | 'finish'; time?: string };
+  /** Run work phases in deadline order. */
+  sortByDeadline?: boolean;
 }
 
 export interface Settings {
@@ -368,7 +374,7 @@ function crossedWarningMark(prev: RustTimerState | null, next: RustTimerState): 
 }
 
 /** Send a desktop notification, asking for permission the first time. */
-async function notify(title: string, body: string): Promise<void> {
+export async function notify(title: string, body: string): Promise<void> {
   try {
     let granted = await isPermissionGranted();
     if (!granted) {

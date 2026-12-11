@@ -1,4 +1,5 @@
 import type { PhaseType } from '../store/timerStore';
+import { CLOCK_TIME_SRC, PlanMode, clockToText, parseClockTime, splitIntoRounds } from './planner';
 
 /**
  * Turns a pasted list (or a .txt / .csv / .json file) into sequencer phases,
@@ -14,6 +15,11 @@ import type { PhaseType } from '../store/timerStore';
  *   Break, 5:00, break       ← CSV / tab / "|" columns work too
  *   - Focus 25m x4           ← bullets are ignored; "x4" repeats the line
  *   Lunch 1h [break]         ← [work] / [break] / [transition] sets the type
+ *   Homework 2h by 11:59pm   ← "by" / "due" / "@" sets a deadline for that phase
+ *   Essay 2h pomodoro 50/10  ← split into work rounds with breaks (25/5 if no numbers)
+ *   finish by 11:59pm        ← plan the whole sequence backwards from a time
+ *   start at 7pm             ← …or forwards from one ("start now" is the default)
+ *   sort                     ← order work phases by deadline
  *   // a comment
  *
  * When no type is given it is guessed from the label ("break", "rest",
@@ -24,6 +30,14 @@ export interface ImportedPhase {
   label: string;
   durationSeconds: number;
   type: PhaseType;
+  /** Deadline as minutes after midnight (1440 = midnight tonight). Which day is decided on load. */
+  by?: number;
+}
+
+export interface ImportedPlan {
+  mode: PlanMode;
+  /** Minutes after midnight for 'start' / 'finish'. */
+  at?: number;
 }
 
 export interface ImportedSequence {
@@ -31,6 +45,8 @@ export interface ImportedSequence {
   name: string;
   phases: ImportedPhase[];
   loop: boolean;
+  plan?: ImportedPlan;
+  sortByDeadline?: boolean;
 }
 
 export interface ImportResult {
@@ -114,8 +130,21 @@ const DEFAULT_LABEL: Record<PhaseType, string> = {
 // ── Lines ────────────────────────────────────────────────────────────────────
 
 type LineResult =
-  | { ok: true; phase: ImportedPhase; repeat: number; note?: string }
+  | { ok: true; phase: ImportedPhase; repeat: number; note?: string; rounds?: { work: number; brk: number } }
   | { ok: false; error: string };
+
+const DEADLINE_RE = new RegExp(`(?:^|\\s)(?:by|due(?:\\s+by)?|before|@)\\s*(${CLOCK_TIME_SRC})(?=\\s|$)`, 'i');
+
+/** One parsed line → the phases it stands for (a "pomodoro" line becomes several). */
+function expandLine(r: Extract<LineResult, { ok: true }>): ImportedPhase[] {
+  if (!r.rounds) return [r.phase];
+  return splitIntoRounds(r.phase.label, r.phase.durationSeconds, r.rounds.work, r.rounds.brk).map(p => ({
+    ...p,
+    durationSeconds: Math.min(MAX_PHASE_SECONDS, Math.max(MIN_PHASE_SECONDS, p.durationSeconds)),
+    // Every round carries the task's deadline, so sorting keeps the rounds together.
+    ...(r.phase.by !== undefined && p.type === 'work' ? { by: r.phase.by } : {}),
+  }));
+}
 
 /** Parse a single phase line such as "Focus 25m x4 [work]". */
 export function parsePhaseLine(raw: string): LineResult {
@@ -127,6 +156,27 @@ export function parsePhaseLine(raw: string): LineResult {
     const t = typeFromWord(m[1]);
     if (t) { type = t; line = line.replace(m[0], ' '); break; }
   }
+  // Deadline: "by 11:59pm", "due 5pm", "due by noon", "@ 23:59".
+  let by: number | undefined;
+  const dl = line.match(DEADLINE_RE);
+  if (dl) {
+    const parsed = parseClockTime(dl[1]);
+    if (parsed === null) return { ok: false, error: `couldn't read the time in "${raw.trim()}"` };
+    by = parsed;
+    line = line.slice(0, dl.index) + ' ' + line.slice(dl.index! + dl[0].length);
+  }
+
+  // Rounds: "pomodoro" (25/5) or "pomodoro 50/10".
+  let rounds: { work: number; brk: number } | undefined;
+  const rd = line.match(/\s(?:pomodoro|pomo|rounds)(?:\s+(\d+)\s*\/\s*(\d+))?(?=\s|$)/i);
+  if (rd) {
+    rounds = { work: rd[1] ? parseInt(rd[1], 10) : 25, brk: rd[2] ? parseInt(rd[2], 10) : 5 };
+    if (rounds.work < 1 || rounds.work > 120 || rounds.brk > 60) {
+      return { ok: false, error: `rounds in "${raw.trim()}" must be 1–120 min work / 0–60 min break` };
+    }
+    line = line.slice(0, rd.index) + ' ' + line.slice(rd.index! + rd[0].length);
+  }
+
   // Collapse runs of spaces only — tabs are column separators (spreadsheet pastes).
   line = line.replace(/ {2,}/g, ' ').trim();
 
@@ -172,7 +222,8 @@ export function parsePhaseLine(raw: string): LineResult {
 
   const finalType: PhaseType = type ?? guessType(label);
   let note: string | undefined;
-  const clamped = Math.min(MAX_PHASE_SECONDS, Math.max(MIN_PHASE_SECONDS, seconds));
+  // A task being split into rounds may be longer than one phase is allowed to be.
+  const clamped = rounds ? Math.max(MIN_PHASE_SECONDS, seconds) : Math.min(MAX_PHASE_SECONDS, Math.max(MIN_PHASE_SECONDS, seconds));
   if (clamped !== seconds) {
     note = `"${raw.trim()}" adjusted to ${formatDurationText(clamped)} (phases must be 30s–2h)`;
   }
@@ -182,11 +233,14 @@ export function parsePhaseLine(raw: string): LineResult {
 
   return {
     ok: true,
-    phase: { label: label || DEFAULT_LABEL[finalType], durationSeconds: clamped, type: finalType },
+    phase: { label: label || DEFAULT_LABEL[finalType], durationSeconds: clamped, type: finalType, ...(by !== undefined ? { by } : {}) },
     repeat,
     note,
+    rounds,
   };
 }
+
+const PLAN_RE = new RegExp(`^(finish(?:\\s+by)?|end(?:\\s+by)?|done\\s+by|start(?:\\s+at)?|begin(?:\\s+at)?)\\s+(${CLOCK_TIME_SRC})$`, 'i');
 
 function parseText(text: string): ImportResult {
   const sequences: ImportedSequence[] = [];
@@ -213,6 +267,15 @@ function parseText(text: string): ImportResult {
     }
 
     if (/^(?:loop|repeat|loop\s*[:=]?\s*(?:on|yes|true))$/i.test(line)) { current.loop = true; return; }
+    if (/^sort(?:\s+by\s+deadlines?)?$/i.test(line)) { current.sortByDeadline = true; return; }
+    if (/^start\s+now$/i.test(line)) { current.plan = { mode: 'now' }; return; }
+    const planLine = line.match(PLAN_RE);
+    if (planLine) {
+      const at = parseClockTime(planLine[2]);
+      if (at === null) { problems.push(`Line ${lineNo}: couldn't read the time in "${line}"`); return; }
+      current.plan = { mode: /^(?:start|begin)/i.test(planLine[1]) ? 'start' : 'finish', at };
+      return;
+    }
     if (/^loop\s*[:=]?\s*(?:off|no|false)$/i.test(line)) { current.loop = false; return; }
 
     const r = parsePhaseLine(line);
@@ -223,12 +286,13 @@ function parseText(text: string): ImportResult {
       return;
     }
     if (r.note) problems.push(`Line ${lineNo}: ${r.note}`);
-    if (total + r.repeat > MAX_PHASES) {
+    const expanded = expandLine(r);
+    if (total + r.repeat * expanded.length > MAX_PHASES) {
       problems.push(`Line ${lineNo}: stopped at ${MAX_PHASES} phases`);
       return;
     }
-    for (let n = 0; n < r.repeat; n++) current.phases.push({ ...r.phase });
-    total += r.repeat;
+    for (let n = 0; n < r.repeat; n++) current.phases.push(...expanded.map(p => ({ ...p })));
+    total += r.repeat * expanded.length;
   });
   flush();
 
@@ -242,7 +306,8 @@ function phaseFromJson(step: unknown, where: string, problems: string[]): Import
     const r = parsePhaseLine(step);
     if (!r.ok) { problems.push(`${where}: ${r.error}`); return []; }
     if (r.note) problems.push(`${where}: ${r.note}`);
-    return Array.from({ length: r.repeat }, () => ({ ...r.phase }));
+    const expanded = expandLine(r);
+    return Array.from({ length: r.repeat }, () => expanded.map(p => ({ ...p }))).flat();
   }
   if (typeof step !== 'object' || step === null) {
     problems.push(`${where}: not a phase`);
@@ -268,7 +333,10 @@ function phaseFromJson(step: unknown, where: string, problems: string[]): Import
   if (clamped !== Math.round(seconds)) {
     problems.push(`${where}: adjusted to ${formatDurationText(clamped)} (phases must be 30s–2h)`);
   }
-  return [{ label: label.trim() || DEFAULT_LABEL[type], durationSeconds: clamped, type }];
+  const rawBy = typeof o.by === 'string' ? o.by : typeof o.deadline === 'string' ? o.deadline : undefined;
+  const by = rawBy !== undefined ? parseClockTime(rawBy) : null;
+  if (rawBy !== undefined && by === null) problems.push(`${where}: couldn't read the deadline "${rawBy}"`);
+  return [{ label: label.trim() || DEFAULT_LABEL[type], durationSeconds: clamped, type, ...(by !== null ? { by } : {}) }];
 }
 
 function parseJson(text: string): ImportResult {
@@ -305,8 +373,21 @@ function parseJson(text: string): ImportResult {
         total++;
       }
     });
-    if (phases.length) sequences.push({ name, phases, loop: s.loop === true });
-    else problems.push(`${name || `Sequence ${si + 1}`} has no usable phases — skipped`);
+    if (!phases.length) {
+      problems.push(`${name || `Sequence ${si + 1}`} has no usable phases — skipped`);
+      return;
+    }
+    const seq: ImportedSequence = { name, phases, loop: s.loop === true };
+    if (s.sortByDeadline === true) seq.sortByDeadline = true;
+    const finish = typeof s.finishBy === 'string' ? parseClockTime(s.finishBy) : null;
+    const start = typeof s.startAt === 'string' ? parseClockTime(s.startAt) : null;
+    const plan = s.plan as { mode?: unknown; time?: unknown } | undefined;
+    if (finish !== null) seq.plan = { mode: 'finish', at: finish };
+    else if (start !== null) seq.plan = { mode: 'start', at: start };
+    else if (plan && (plan.mode === 'start' || plan.mode === 'finish') && typeof plan.time === 'string' && parseClockTime(plan.time) !== null) {
+      seq.plan = { mode: plan.mode, at: parseClockTime(plan.time)! };
+    }
+    sequences.push(seq);
   });
   return { sequences, problems };
 }
@@ -319,16 +400,20 @@ export function parseSequenceImport(text: string): ImportResult {
   return t.startsWith('{') || t.startsWith('[') ? parseJson(t) : parseText(t);
 }
 
-/** The editor's phases as import-ready text, so a sequence round-trips through any text editor. */
-export function phasesToText(name: string, phases: ImportedPhase[], loop: boolean): string {
+/** A sequence as import-ready text, so it round-trips through any text editor. */
+export function sequenceToText(seq: ImportedSequence): string {
   const lines: string[] = [];
-  if (name.trim()) lines.push(`# ${name.trim()}`);
-  if (loop) lines.push('loop');
-  for (const p of phases) {
+  if (seq.name.trim()) lines.push(`# ${seq.name.trim()}`);
+  if (seq.loop) lines.push('loop');
+  if (seq.plan?.mode === 'finish' && seq.plan.at !== undefined) lines.push(`finish by ${clockToText(seq.plan.at)}`);
+  if (seq.plan?.mode === 'start' && seq.plan.at !== undefined) lines.push(`start at ${clockToText(seq.plan.at)}`);
+  if (seq.sortByDeadline) lines.push('sort by deadline');
+  for (const p of seq.phases) {
     const label = p.label.trim() || DEFAULT_LABEL[p.type];
     // Only spell the type out when the label alone would guess wrong.
     const tag = guessType(label) === p.type ? '' : ` [${p.type}]`;
-    lines.push(`${label} ${formatDurationText(p.durationSeconds)}${tag}`);
+    const by = p.by !== undefined ? ` by ${clockToText(p.by)}` : '';
+    lines.push(`${label} ${formatDurationText(p.durationSeconds)}${by}${tag}`);
   }
   return lines.join('\n') + '\n';
 }
