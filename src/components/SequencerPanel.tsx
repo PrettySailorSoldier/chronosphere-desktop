@@ -7,14 +7,15 @@ import {
   isCustomStep, sequenceStepLabel, sequenceStepSeconds, notify,
 } from '../store/timerStore';
 import {
-  parseSequenceImport, sequenceToText, formatDurationText, ImportedPhase, ImportedPlan,
+  parseSequenceImport, sequenceToText, formatDurationText, parseDurationText, ImportedPhase, ImportedPlan,
 } from '../utils/sequenceImport';
 import {
-  PlanMode, computePlan, sortByDeadline, splitIntoRounds, clockOnDay, minutesOfDay,
+  PlanMode, FillNote, computePlan, resolveFill, sortByDeadline, splitIntoRounds, clockOnDay, minutesOfDay,
   clockToStorage, parseClockTime, isPast, futureAlternatives, formatClock, formatClockRange,
   formatDayClock, formatSpan, formatRelative, dayOffsetOf,
 } from '../utils/planner';
 import { ClockTimeInput } from './ClockTimeInput';
+import { EndTimes } from './EndTimes';
 import styles from './SequencerPanel.module.css';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -26,6 +27,12 @@ interface Phase {
   type: PhaseType;
   /** Absolute deadline (epoch ms) — this phase should be finished by then. */
   deadlineMs?: number;
+  /**
+   * Takes whatever time is left (before its deadline, or the finish-by time)
+   * instead of a fixed length. `durationSeconds` is recomputed from the plan
+   * until a run starts, which freezes it.
+   */
+  fill?: boolean;
 }
 
 /** Shape of sequencer-state.json. Everything after `phases` was added later, so it's all optional. */
@@ -42,6 +49,33 @@ interface PersistedState {
   showTimes?: boolean;
   /** Phase ids in the order the current run is playing them (only while sorted). */
   runOrder?: string[] | null;
+}
+
+/** What undo / redo step through: the phases and the plan, not display preferences. */
+interface Snapshot {
+  phases: Phase[];
+  loop: boolean;
+  planMode: PlanMode;
+  planTimeMs: number | null;
+  sortOn: boolean;
+  savedName: string;
+}
+
+const HISTORY_LIMIT = 100;
+/** Edits closer together than this (typing a name, nudging a time) undo as one step. */
+const HISTORY_SETTLE_MS = 600;
+
+function sameSnapshotRefs(a: Snapshot, b: Snapshot): boolean {
+  return a.phases === b.phases && a.loop === b.loop && a.planMode === b.planMode
+    && a.planTimeMs === b.planTimeMs && a.sortOn === b.sortOn && a.savedName === b.savedName;
+}
+
+function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
+  return sameSnapshotRefs(a, b) || (
+    a.loop === b.loop && a.planMode === b.planMode && a.planTimeMs === b.planTimeMs
+    && a.sortOn === b.sortOn && a.savedName === b.savedName
+    && JSON.stringify(a.phases) === JSON.stringify(b.phases)
+  );
 }
 
 /** A time the user set that had already passed — the "did you mean…?" prompt. */
@@ -147,17 +181,66 @@ function fmtDuration(s: number): string {
   return `${m}:${String(ss).padStart(2, '0')}`;
 }
 
-function parseDuration(raw: string): number | null {
-  const t = raw.trim();
-  if (/^\d+$/.test(t)) return Math.min(7200, Math.max(30, parseInt(t) * 60));
-  const m = t.match(/^(\d+):(\d{1,2})$/);
-  if (m) {
-    const mins = parseInt(m[1]);
-    const secs = parseInt(m[2]);
-    if (secs >= 60) return null;
-    return Math.min(7200, Math.max(30, mins * 60 + secs));
-  }
-  return null;
+/** What was typed in a duration box: "25", "1:30", "1h30m", or "fill" for "the time left". */
+function parseDurationInput(raw: string): number | 'fill' | null {
+  const t = raw.trim().toLowerCase();
+  if (t === 'fill' || t === '↔') return 'fill';
+  const s = parseDurationText(t);
+  return s === null || s <= 0 ? null : Math.min(7200, Math.max(30, s));
+}
+
+function withoutFill(p: Phase): Phase {
+  const { fill: _fill, ...rest } = p;
+  return rest;
+}
+
+/** Epoch ms → the "HH:MM" an <input type="time"> holds. */
+function toTimeValue(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+const FILL_TITLES: Record<FillNote | 'ok', string> = {
+  ok:     'Fills the time left',
+  open:   'Fills the time left — but nothing sets an end yet. Use 🏁 Finish by, or give it a due time.',
+  short:  'Fills the time left — and there’s none left before its end, so it gets a minute',
+  capped: 'Fills the time left — capped at 2h; the rest is spare time',
+};
+
+/**
+ * An end time typed into a box. Holds its own draft while focused, so the clock
+ * ticking (and the plan shifting by a few seconds) doesn't fight the typing.
+ * Commits on blur or Enter; Escape backs out.
+ */
+function EndTimeInput({ endMs, onCommit, onDone, autoFocus }: {
+  endMs: number;
+  onCommit: (hhmm: string) => void;
+  onDone?: () => void;
+  autoFocus?: boolean;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const cancelRef = useRef(false);
+  return (
+    <input
+      type="time"
+      className={styles.endTimeInput}
+      value={draft ?? toTimeValue(endMs)}
+      autoFocus={autoFocus}
+      onChange={e => setDraft(e.target.value)}
+      onKeyDown={e => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+        if (e.key === 'Escape') { cancelRef.current = true; e.currentTarget.blur(); }
+      }}
+      onBlur={() => {
+        const value = draft;
+        setDraft(null);
+        if (!cancelRef.current && value && value !== toTimeValue(endMs)) onCommit(value);
+        cancelRef.current = false;
+        onDone?.();
+      }}
+      title="When this phase should end — its length changes to fit"
+    />
+  );
 }
 
 function toResolvedSteps(phases: Phase[]): ResolvedStep[] {
@@ -193,6 +276,7 @@ function toSavedSteps(phases: ImportedPhase[]): CustomStep[] {
     sound: TYPE_SOUNDS[p.type],
     type: p.type,
     ...(p.by !== undefined ? { by: clockToStorage(p.by) } : {}),
+    ...(p.fill ? { fill: true } : {}),
   }));
 }
 
@@ -203,6 +287,7 @@ function toPlain(p: Phase): ImportedPhase {
     durationSeconds: p.durationSeconds,
     type: p.type,
     ...(p.deadlineMs !== undefined ? { by: minutesOfDay(p.deadlineMs) } : {}),
+    ...(p.fill ? { fill: true } : {}),
   };
 }
 
@@ -266,6 +351,7 @@ Clean master bedroom 45m
 Garage shelves 1h
 Break 10m
 Homework 2h pomodoro by 11:59pm
+Fortnite          ← no length: fills the time left
 
 Or open a .txt / .csv / .json file.`;
 
@@ -280,6 +366,7 @@ function fromSavedSequence(seq: Sequence, settings: Settings, now: number): Phas
       durationSeconds: sequenceStepSeconds(step, settings),
       type: isCustomStep(step) ? step.type ?? 'work' : PRESET_TYPES[step],
       ...(by !== null ? { deadlineMs: clockOnDay(by, now) } : {}),
+      ...(isCustomStep(step) && step.fill ? { fill: true } : {}),
     }];
   });
 }
@@ -328,9 +415,16 @@ export function SequencerPanel() {
 
   // ── Editor UI state ─────────────────────────────────────────────────────────
   const [editingDurId,  setEditingDurId]  = useState<string | null>(null);
+  /** Whether the duration box being typed in is the one on the row or in the expanded editor. */
+  const [editingDurWhere, setEditingDurWhere] = useState<'row' | 'editor'>('row');
   const [editingDurVal, setEditingDurVal] = useState('');
+  /** Phase whose name is being typed straight into its row. */
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [labelDraft,    setLabelDraft]    = useState('');
+  const labelCancelRef = useRef(false);
+  /** Phase whose end time is being typed into its row. */
+  const [editingEndId,  setEditingEndId]  = useState<string | null>(null);
   const [dragOverIdx,   setDragOverIdx]   = useState<number | null>(null);
-  const [newPhaseId,    setNewPhaseId]    = useState<string | null>(null);
   const [expandedEditId, setExpandedEditId] = useState<string | null>(null);
   /** Name typed into the save box; null while the box is closed. */
   const [saveDraft,     setSaveDraft]     = useState<string | null>(null);
@@ -403,13 +497,24 @@ export function SequencerPanel() {
     return () => clearInterval(id);
   }, [running]);
 
-  const plan = useMemo(() => computePlan(
-    orderedPhases,
-    planMode,
-    planTimeMs,
-    isOurs && activeIdx !== null ? { activeIdx, remainingSeconds: secondsLeft } : null,
-    now,
-  ), [orderedPhases, planMode, planTimeMs, isOurs, activeIdx, secondsLeft, now]);
+  // Fill phases take their share of the time left. Mid-run the lengths are the
+  // ones frozen in when the run started, because that's what the engine plays.
+  const { phases: resolvedPhases, notes: fillNotes } = useMemo(
+    () => (isOurs ? { phases: orderedPhases, notes: new Map<string, FillNote>() } : resolveFill(orderedPhases, planMode, planTimeMs, now)),
+    [orderedPhases, planMode, planTimeMs, now, isOurs],
+  );
+  const resolvedRef = useRef(resolvedPhases);
+  resolvedRef.current = resolvedPhases;
+  const hasFill = resolvedPhases.some(p => p.fill);
+
+  const liveRun = isOurs && activeIdx !== null ? { activeIdx, remainingSeconds: secondsLeft } : null;
+  const plan = useMemo(
+    () => computePlan(resolvedPhases, planMode, planTimeMs, liveRun, now),
+    // liveRun is rebuilt every render; its parts are the real dependencies.
+    [resolvedPhases, planMode, planTimeMs, isOurs, activeIdx, secondsLeft, now],
+  );
+  const planRef = useRef(plan);
+  planRef.current = plan;
 
   // Flash the "complete" state, but only when our run actually reached the end —
   // being stopped or reset is not a completion. `sequence:complete` carries the
@@ -460,6 +565,8 @@ export function SequencerPanel() {
       } catch (e) {
         console.warn('SequencerPanel: store load failed', e);
       }
+      // Undo history starts from what was loaded, not from the built-in defaults.
+      if (mountedRef.current) setHistoryReady(true);
     })();
     return () => {
       mountedRef.current = false;
@@ -496,6 +603,131 @@ export function SequencerPanel() {
     void saveToStore(phasesRef.current);
   }, [planMode, planTimeMs, sortOn, reminderLead, showTimes, runOrder, saveToStore]);
 
+  // ── Undo / redo ───────────────────────────────────────────────────────────────
+  // Rather than threading history through every handler, watch the editable
+  // state: once it has settled after a change, the state before the change
+  // becomes an undo step. A burst of edits (typing a name) settles into one.
+  const [historyReady, setHistoryReady] = useState(false);
+  const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 });
+  const historyRef = useRef<{ past: Snapshot[]; future: Snapshot[]; committed: Snapshot | null; timer: ReturnType<typeof setTimeout> | null }>(
+    { past: [], future: [], committed: null, timer: null },
+  );
+  const snapshot = useMemo<Snapshot>(
+    () => ({ phases, loop, planMode, planTimeMs, sortOn, savedName }),
+    [phases, loop, planMode, planTimeMs, sortOn, savedName],
+  );
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+
+  const updateHistoryCounts = useCallback(() => {
+    const h = historyRef.current;
+    setHistoryCounts({ undo: h.past.length, redo: h.future.length });
+  }, []);
+
+  /** Record a pending change now instead of waiting for it to settle. */
+  const flushHistory = useCallback(() => {
+    const h = historyRef.current;
+    if (h.timer) { clearTimeout(h.timer); h.timer = null; }
+    const current = snapshotRef.current;
+    if (h.committed && !sameSnapshot(h.committed, current)) {
+      h.past.push(h.committed);
+      if (h.past.length > HISTORY_LIMIT) h.past.shift();
+      h.future = [];
+    }
+    h.committed = current;
+    updateHistoryCounts();
+  }, [updateHistoryCounts]);
+
+  /** A change the app made itself (not an edit) — fold it in without an undo step. */
+  const adoptWithoutHistory = useCallback((patch: Partial<Snapshot>) => {
+    flushHistory();
+    const h = historyRef.current;
+    if (h.committed) h.committed = { ...h.committed, ...patch };
+  }, [flushHistory]);
+
+  useEffect(() => {
+    if (!historyReady) return;
+    const h = historyRef.current;
+    if (h.committed === null) { h.committed = snapshot; return; }
+    if (sameSnapshotRefs(h.committed, snapshot)) return;
+    if (h.timer) clearTimeout(h.timer);
+    h.timer = setTimeout(flushHistory, HISTORY_SETTLE_MS);
+  }, [snapshot, historyReady, flushHistory]);
+
+  useEffect(() => () => {
+    if (historyRef.current.timer) clearTimeout(historyRef.current.timer);
+  }, []);
+
+  /** Put the editor back to a recorded state. False if the user backed out. */
+  const applySnapshot = useCallback((target: Snapshot): boolean => {
+    // The engine plays a fixed list of steps; adding, removing or reordering
+    // phases under it can't be squared with the run in progress.
+    if (activeIdxRef.current !== null) {
+      const ids = (list: Phase[]) => list.map(p => p.id).join(',');
+      if (ids(target.phases) !== ids(phasesRef.current)) {
+        if (!window.confirm('This changes which phases there are, so it will stop the running sequence. Continue?')) return false;
+        void useTimerStore.getState().stop(SEQUENCER_ID);
+      } else if (target.loop !== loopRef.current) {
+        void useTimerStore.getState().setSequenceLoop(SEQUENCER_ID, target.loop);
+      }
+    }
+    phasesRef.current    = target.phases;
+    loopRef.current      = target.loop;
+    savedNameRef.current = target.savedName;
+    planModeRef.current  = target.planMode;
+    planTimeRef.current  = target.planTimeMs;
+    sortOnRef.current    = target.sortOn;
+    setPhases(target.phases);
+    setLoop(target.loop);
+    setSavedName(target.savedName);
+    setPlanMode(target.planMode);
+    setPlanTimeMs(target.planTimeMs);
+    setSortOn(target.sortOn);
+    setEditingLabelId(null);
+    setEditingDurId(null);
+    setEditingEndId(null);
+    void saveToStore(target.phases);
+    return true;
+  }, [saveToStore]);
+
+  const handleUndo = useCallback(() => {
+    flushHistory();
+    const h = historyRef.current;
+    const target = h.past[h.past.length - 1];
+    if (!target || !h.committed) return;
+    if (!applySnapshot(target)) return;
+    h.past.pop();
+    h.future.push(h.committed);
+    h.committed = target;
+    updateHistoryCounts();
+  }, [flushHistory, applySnapshot, updateHistoryCounts]);
+
+  const handleRedo = useCallback(() => {
+    flushHistory();
+    const h = historyRef.current;
+    const target = h.future[h.future.length - 1];
+    if (!target || !h.committed) return;
+    if (!applySnapshot(target)) return;
+    h.future.pop();
+    h.past.push(h.committed);
+    h.committed = target;
+    updateHistoryCounts();
+  }, [flushHistory, applySnapshot, updateHistoryCounts]);
+
+  // Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z — but inside a text box they stay the box's own undo.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) { e.preventDefault(); handleUndo(); }
+      else if (key === 'y' || (key === 'z' && e.shiftKey)) { e.preventDefault(); handleRedo(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleUndo, handleRedo]);
+
   // ── Control handlers — all delegate to the shared engine ─────────────────────
   const handleStart = useCallback(async () => {
     const store = useTimerStore.getState();
@@ -508,10 +740,20 @@ export function SequencerPanel() {
 
     // Freeze the deadline order for this run — editing a deadline mid-run must
     // not reshuffle phases the engine is already playing in a fixed order.
-    const order = sortOnRef.current ? sortByDeadline(phasesRef.current) : phasesRef.current;
+    const sorted = sortOnRef.current ? sortByDeadline(phasesRef.current) : phasesRef.current;
+    // Fill phases get their share of the time left as of now, and keep it for the run.
+    const order = resolveFill(sorted, planModeRef.current, planTimeRef.current, Date.now()).phases;
     const steps = toResolvedSteps(order);
     if (steps.length === 0) return;
     setRunOrder(sortOnRef.current ? order.map(p => p.id) : null);
+    if (order.some(p => p.fill)) {
+      const lengths = new Map(order.map(p => [p.id, p.durationSeconds]));
+      const frozen = phasesRef.current.map(p => (p.fill ? { ...p, durationSeconds: lengths.get(p.id) ?? p.durationSeconds } : p));
+      phasesRef.current = frozen;
+      setPhases(frozen);
+      void saveToStore(frozen);
+      adoptWithoutHistory({ phases: frozen });
+    }
     for (const key of [...firedRef.current]) if (key.startsWith('behind:')) firedRef.current.delete(key);
 
     setIsComplete(false);
@@ -526,7 +768,7 @@ export function SequencerPanel() {
       console.warn('Sequencer start failed:', e);
       store.showToast('Could not start the sequence');
     }
-  }, []);
+  }, [saveToStore, adoptWithoutHistory]);
 
   const handlePause = useCallback(() => { void useTimerStore.getState().pause(SEQUENCER_ID); }, []);
 
@@ -570,22 +812,91 @@ export function SequencerPanel() {
     setExpandedEditId(prev => prev === id ? null : id);
   }, []);
 
-  const handleAdjust = useCallback((id: string, delta: number) => {
+  const startLabelEdit = useCallback((id: string, current: string) => {
+    labelCancelRef.current = false;
+    setEditingLabelId(id);
+    setLabelDraft(current);
+  }, []);
+
+  /** The row's name box lost focus: keep what was typed, unless Escape backed out. */
+  const finishLabelEdit = useCallback((id: string) => {
+    if (!labelCancelRef.current) handleLabelChange(id, labelDraft.trim());
+    labelCancelRef.current = false;
+    setEditingLabelId(null);
+  }, [labelDraft, handleLabelChange]);
+
+  /** Give a phase a fixed length (which also ends "fill"). */
+  const setDuration = useCallback((id: string, seconds: number) => {
+    const secs = Math.min(7200, Math.max(30, Math.round(seconds)));
     // If this is the phase in flight, push the change through to the engine so
     // the live countdown and the editor stay in agreement.
     const idx = orderedRef.current.findIndex(p => p.id === id);
-    if (idx !== -1 && idx === activeIdxRef.current) {
-      void useTimerStore.getState().extendTimer(SEQUENCER_ID, delta);
+    const current = resolvedRef.current.find(p => p.id === id)?.durationSeconds;
+    if (idx !== -1 && idx === activeIdxRef.current && current !== undefined && secs !== current) {
+      void useTimerStore.getState().extendTimer(SEQUENCER_ID, secs - current);
     }
     setPhases(prev => {
-      const next = prev.map(p => {
-        if (p.id !== id) return p;
-        return { ...p, durationSeconds: Math.min(7200, Math.max(30, p.durationSeconds + delta)) };
-      });
+      const next = prev.map(p => (p.id === id ? { ...withoutFill(p), durationSeconds: secs } : p));
       saveToStore(next);
       return next;
     });
   }, [saveToStore]);
+
+  const handleAdjust = useCallback((id: string, delta: number) => {
+    const current = resolvedRef.current.find(p => p.id === id)?.durationSeconds;
+    if (current !== undefined) setDuration(id, current + delta);
+  }, [setDuration]);
+
+  /** Switch a phase between a fixed length and "fill the time left". */
+  const handleToggleFill = useCallback((id: string) => {
+    const p = phasesRef.current.find(x => x.id === id);
+    if (!p) return;
+    if (p.fill) {
+      setDuration(id, resolvedRef.current.find(x => x.id === id)?.durationSeconds ?? p.durationSeconds);
+      return;
+    }
+    setPhases(prev => {
+      const next = prev.map(x => (x.id === id ? { ...x, fill: true } : x));
+      saveToStore(next);
+      return next;
+    });
+  }, [setDuration, saveToStore]);
+
+  /**
+   * "This phase should end at HH:MM" → the length that makes it so. The time is
+   * read as the first such moment after the phase starts. With "finish by" the
+   * last phases are pinned to the finish time, so changing their length can't
+   * move their end — say so rather than appear to ignore the edit.
+   */
+  const handleEndCommit = useCallback((id: string, hhmm: string) => {
+    const [h, m] = hhmm.split(':').map(Number);
+    if (Number.isNaN(h) || Number.isNaN(m)) return;
+    const idx = resolvedRef.current.findIndex(p => p.id === id);
+    const timing = planRef.current.timings[idx];
+    if (idx === -1 || !timing || timing.done) return;
+
+    let target = clockOnDay(h * 60 + m, timing.startMs);
+    if (target <= timing.startMs) target = clockOnDay(h * 60 + m, timing.startMs, 1);
+    const current = resolvedRef.current[idx].durationSeconds;
+    const wanted = Math.round((current * 1000 + (target - timing.endMs)) / 60_000) * 60;
+    if (wanted < 30 || wanted > 7200) {
+      useTimerStore.getState().showToast(wanted < 30 ? 'That’s before this phase starts' : 'A phase can be at most 2h long');
+      return;
+    }
+
+    if (idx !== activeIdxRef.current) {
+      // Try it first: does the end actually land there?
+      const trial = orderedRef.current.map(p => (p.id === id ? { ...withoutFill(p), durationSeconds: wanted } : p));
+      const resolved = isOurs ? trial : resolveFill(trial, planModeRef.current, planTimeRef.current, Date.now()).phases;
+      const live = activeIdxRef.current !== null ? { activeIdx: activeIdxRef.current, remainingSeconds: secondsLeft } : null;
+      const after = computePlan(resolved, planModeRef.current, planTimeRef.current, live, Date.now()).timings[idx];
+      if (!after || Math.abs(after.endMs - target) > 90_000) {
+        useTimerStore.getState().showToast('With 🏁 Finish by, this phase’s end is pinned to the finish time — change the Finish-by time, or a later phase, instead');
+        return;
+      }
+    }
+    setDuration(id, wanted);
+  }, [setDuration, isOurs, secondsLeft]);
 
   const handleRemove = useCallback((id: string) => {
     const idx = orderedRef.current.findIndex(p => p.id === id);
@@ -607,13 +918,13 @@ export function SequencerPanel() {
 
   const handleAddPhase = useCallback(() => {
     const id = genId();
-    setNewPhaseId(id);
+    startLabelEdit(id, '');
     setPhases(prev => {
       const next = [...prev, { id, label: '', durationSeconds: 300, type: 'work' as const }];
       saveToStore(next);
       return next;
     });
-  }, [saveToStore]);
+  }, [saveToStore, startLabelEdit]);
 
   // Insert a new blank phase at the given index.
   // If the sequence is running and the user inserts before/at the active step,
@@ -625,14 +936,14 @@ export function SequencerPanel() {
       void useTimerStore.getState().stop(SEQUENCER_ID);
     }
     const id = genId();
-    setNewPhaseId(id);
+    startLabelEdit(id, '');
     setPhases(prev => {
       const next = [...prev];
       next.splice(insertIdx, 0, { id, label: '', durationSeconds: 300, type: 'work' as const });
       saveToStore(next);
       return next;
     });
-  }, [saveToStore]);
+  }, [saveToStore, startLabelEdit]);
 
   const handleTemplate = useCallback((key: string) => {
     const template = TEMPLATES[key];
@@ -667,7 +978,10 @@ export function SequencerPanel() {
     const store = useTimerStore.getState();
     if (phasesRef.current.length === 0) { store.showToast('Add at least one phase first'); return; }
 
-    const { list, updated } = upsertByName(store.sequences, name, phasesRef.current.map(toPlain), loopRef.current, {
+    // Fill phases are saved with the length they'd get right now, for players that can't fill.
+    const lengths = new Map(resolvedRef.current.map(p => [p.id, p.durationSeconds]));
+    const plain = phasesRef.current.map(p => toPlain({ ...p, durationSeconds: lengths.get(p.id) ?? p.durationSeconds }));
+    const { list, updated } = upsertByName(store.sequences, name, plain, loopRef.current, {
       plan: toPlainPlan(planModeRef.current, planTimeRef.current),
       sortByDeadline: sortOnRef.current,
     });
@@ -675,10 +989,11 @@ export function SequencerPanel() {
 
     savedNameRef.current = name;
     setSavedName(name);
+    adoptWithoutHistory({ savedName: name });
     saveToStore(phasesRef.current);
     setSaveDraft(null);
     store.showToast(updated ? `Updated "${name}" ✓` : `Saved "${name}" ✓`);
-  }, [saveDraft, saveToStore]);
+  }, [saveDraft, saveToStore, adoptWithoutHistory]);
 
   // ── Import / export ───────────────────────────────────────────────────────────
   const importResult = useMemo(
@@ -908,6 +1223,8 @@ export function SequencerPanel() {
     };
 
     if (!started) {
+      // Fill phases stretch to meet the deadlines, so "start by" is always "now" — nothing to remind about.
+      if (hasFill && planMode !== 'start') return;
       const target = planMode === 'start' && planTimeMs !== null ? planTimeMs : plan.latestStartMs;
       if (target === null) return;
       const why = planMode === 'start' ? `(planned for ${formatClock(target)})` : constraint();
@@ -932,7 +1249,7 @@ export function SequencerPanel() {
         }
       }
     }
-  }, [now, plan, planMode, planTimeMs, reminderLead, started, orderedPhases, savedName]);
+  }, [now, plan, planMode, planTimeMs, reminderLead, started, orderedPhases, savedName, hasFill]);
 
   const handleDeleteSaved = useCallback((seq: Sequence) => {
     if (!window.confirm(`Delete saved sequence "${seq.name}"?`)) return;
@@ -969,27 +1286,27 @@ export function SequencerPanel() {
   }, [saveToStore]);
 
   // ── Inline duration editing ───────────────────────────────────────────────────
-  const handleDurClick = useCallback((id: string, current: number) => {
+  const handleDurClick = useCallback((id: string, current: number, fill: boolean, where: 'row' | 'editor') => {
     setEditingDurId(id);
-    setEditingDurVal(fmtDuration(current));
+    setEditingDurWhere(where);
+    setEditingDurVal(fill ? 'fill' : fmtDuration(current));
   }, []);
 
   const handleDurCommit = useCallback((id: string) => {
-    const parsed = parseDuration(editingDurVal);
-    if (parsed !== null) {
-      setPhases(prev => {
-        const next = prev.map(p => p.id === id ? { ...p, durationSeconds: parsed } : p);
-        saveToStore(next);
-        return next;
-      });
+    const parsed = parseDurationInput(editingDurVal);
+    const isFill = phasesRef.current.find(p => p.id === id)?.fill ?? false;
+    if (parsed === 'fill') {
+      if (!isFill) handleToggleFill(id);
+    } else if (parsed !== null) {
+      setDuration(id, parsed);
     }
     setEditingDurId(null);
     setEditingDurVal('');
-  }, [editingDurVal, saveToStore]);
+  }, [editingDurVal, setDuration, handleToggleFill]);
 
   // ── Derived values for render ─────────────────────────────────────────────────
   const activePhase   = activeIdx !== null ? orderedPhases[activeIdx] ?? null : null;
-  const totalDuration = phases.reduce((acc, p) => acc + p.durationSeconds, 0) || 1;
+  const totalDuration = resolvedPhases.reduce((acc, p) => acc + p.durationSeconds, 0) || 1;
 
   /** Pending "did you mean…?" prompts whose time is still in the past. */
   const visibleChecks = timeChecks.flatMap(c => {
@@ -1016,6 +1333,17 @@ export function SequencerPanel() {
     if (plan.running) {
       return { text: `Ends ${formatClock(plan.endMs)}${slackText}${loopNote}`, tone };
     }
+    if (hasFill && planMode !== 'start' && (planMode === 'finish' || [...fillNotes.values()].some(n => n !== 'open'))) {
+      // The fill phases soak up the slack, so there's no "start by" — just start.
+      const fillSecs = resolvedPhases.filter(p => p.fill).reduce((a, p) => a + p.durationSeconds, 0);
+      const short = [...fillNotes.values()].includes('short');
+      return {
+        text: short
+          ? `No time left for the ↔ fill phases — starting now ends ${formatClock(plan.endMs)}${slackText}`
+          : `Start now → done ${formatClock(plan.endMs)} · ↔ fill phases get ${formatSpan(fillSecs * 1000)}${loopNote}`,
+        tone: short || (slack !== null && slack < 0) ? 'late' as const : 'ok' as const,
+      };
+    }
     if (planMode === 'finish' && plan.latestStartMs !== null) {
       if (plan.latestStartMs >= now - 60_000) {
         return {
@@ -1035,6 +1363,9 @@ export function SequencerPanel() {
       ? ` · start by ${formatClock(plan.latestStartMs)}` : '';
     return { text: `Starting now → ends ${formatClock(plan.endMs)}${slackText}${startBy}${loopNote}`, tone };
   })();
+  // An edit that hasn't settled into an undo step yet can still be undone.
+  const committedSnapshot = historyRef.current.committed;
+  const hasPendingEdit = committedSnapshot !== null && !sameSnapshotRefs(committedSnapshot, snapshot);
   const willOverwrite = saveDraft !== null && sequences.some(
     s => s.name.trim().toLowerCase() === saveDraft.trim().toLowerCase(),
   );
@@ -1067,8 +1398,8 @@ export function SequencerPanel() {
 
       {/* ── SECTION 1: Sequence Strip ── */}
       <div className={styles.strip}>
-        {orderedPhases.map((phase, i) => {
-          const flexVal = Math.max(1, (phase.durationSeconds / totalDuration) * orderedPhases.length * 2);
+        {resolvedPhases.map((phase, i) => {
+          const flexVal = Math.max(1, (phase.durationSeconds / totalDuration) * resolvedPhases.length * 2);
           return (
             <div
               key={phase.id}
@@ -1089,7 +1420,7 @@ export function SequencerPanel() {
               }}
             >
               <span className={styles.capsuleLabel}>{phase.label || '…'}</span>
-              <span className={styles.capsuleDuration}>{fmtDuration(phase.durationSeconds)}</span>
+              <span className={styles.capsuleDuration}>{phase.fill ? '↔ ' : ''}{fmtDuration(phase.durationSeconds)}</span>
             </div>
           );
         })}
@@ -1132,6 +1463,15 @@ export function SequencerPanel() {
           </span>
         </div>
       </div>
+
+      {started && mine && !isComplete && (
+        <EndTimes
+          remainingSeconds={secondsLeft}
+          afterSeconds={mine.sequence_after_seconds ?? 0}
+          loops={mine.sequence_loops ?? loop}
+          paused={paused}
+        />
+      )}
 
       {/* ── SECTION 3: Controls ── */}
       <div className={styles.controls}>
@@ -1245,6 +1585,24 @@ export function SequencerPanel() {
           {saveDraft === null ? (
             <div className={styles.barActions}>
               <button
+                className={styles.saveBtn}
+                onClick={handleUndo}
+                disabled={historyCounts.undo === 0 && !hasPendingEdit}
+                title="Undo (Ctrl+Z)"
+                aria-label="Undo"
+              >
+                ↶
+              </button>
+              <button
+                className={styles.saveBtn}
+                onClick={handleRedo}
+                disabled={historyCounts.redo === 0}
+                title="Redo (Ctrl+Y)"
+                aria-label="Redo"
+              >
+                ↷
+              </button>
+              <button
                 className={[styles.saveBtn, importText !== null ? styles.saveBtnActive : ''].filter(Boolean).join(' ')}
                 onClick={() => setImportText(prev => prev === null ? '' : null)}
                 aria-expanded={importText !== null}
@@ -1312,34 +1670,45 @@ export function SequencerPanel() {
             />
 
             {/* Preview of what will be imported */}
-            {importResult.sequences.length === 1 && (
+            {importResult.sequences.length === 1 && (() => {
+              const seq = importResult.sequences[0];
+              const fillCount = seq.phases.filter(p => p.fill).length;
+              return (
               <div className={styles.importPreview}>
                 <div className={styles.importSummary}>
-                  {importResult.sequences[0].name && <strong>{importResult.sequences[0].name} · </strong>}
-                  {importResult.sequences[0].phases.length} phase{importResult.sequences[0].phases.length === 1 ? '' : 's'}
+                  {seq.name && <strong>{seq.name} · </strong>}
+                  {seq.phases.length} phase{seq.phases.length === 1 ? '' : 's'}
                   {' · '}
-                  {formatDurationText(importResult.sequences[0].phases.reduce((a, p) => a + p.durationSeconds, 0))}
-                  {importResult.sequences[0].loop ? ' · 🔁 loops' : ''}
+                  {formatDurationText(seq.phases.reduce((a, p) => a + (p.fill ? 0 : p.durationSeconds), 0))}
+                  {fillCount > 0 ? ` + ${fillCount} filling the time left` : ''}
+                  {seq.loop ? ' · 🔁 loops' : ''}
                 </div>
                 <div className={styles.importChips}>
-                  {importResult.sequences[0].phases.slice(0, 40).map((p, i) => (
+                  {seq.phases.slice(0, 40).map((p, i) => (
                     <span key={i} className={styles.importChip} style={{ borderColor: `${TYPE_COLORS[p.type]}99`, background: `${TYPE_COLORS[p.type]}1a` }}>
-                      {p.label} <span className={styles.importChipDur}>{fmtDuration(p.durationSeconds)}</span>
+                      {p.label} <span className={styles.importChipDur}>{p.fill ? '↔ fill' : fmtDuration(p.durationSeconds)}</span>
                     </span>
                   ))}
-                  {importResult.sequences[0].phases.length > 40 && (
-                    <span className={styles.importChipDur}>+{importResult.sequences[0].phases.length - 40} more</span>
+                  {seq.phases.length > 40 && (
+                    <span className={styles.importChipDur}>+{seq.phases.length - 40} more</span>
                   )}
                 </div>
+                {fillCount > 0 && (
+                  <div className={styles.planHint}>
+                    ↔ Phases without a length share the time left before 🏁 Finish by (or their own “by” time).
+                  </div>
+                )}
               </div>
-            )}
+              );
+            })()}
             {importResult.sequences.length > 1 && (
               <div className={styles.importPreview}>
                 <div className={styles.importSummary}>{importResult.sequences.length} sequences found:</div>
                 {importResult.sequences.map((s, i) => (
                   <div key={i} className={styles.importSeqLine}>
                     {s.loop ? '🔁 ' : ''}<strong>{s.name || `Imported ${i + 1}`}</strong>
-                    {' — '}{s.phases.length} phases · {formatDurationText(s.phases.reduce((a, p) => a + p.durationSeconds, 0))}
+                    {' — '}{s.phases.length} phases · {formatDurationText(s.phases.reduce((a, p) => a + (p.fill ? 0 : p.durationSeconds), 0))}
+                    {s.phases.some(p => p.fill) ? ' + fill' : ''}
                     {sequences.some(x => x.name.trim().toLowerCase() === (s.name || `Imported ${i + 1}`).toLowerCase()) && (
                       <span className={styles.importChipDur}> (replaces saved)</span>
                     )}
@@ -1526,7 +1895,8 @@ export function SequencerPanel() {
                 </label>
                 <div className={styles.planHint}>
                   Reminders and "running behind" alerts arrive as desktop notifications while the app is open
-                  (it can be hidden in the tray). Give a phase a deadline with ✎ → Due by.
+                  (it can be hidden in the tray). Give a phase a deadline with ✎ → Due by. Click a phase’s name, length or
+                  end time to change it; type “fill” as the length to have it take the time left.
                 </div>
               </div>
             )}
@@ -1539,7 +1909,7 @@ export function SequencerPanel() {
             than letting edits look like they apply to the run in progress. */}
         {started && (
           <div className={styles.sectionLabel} style={{ opacity: 0.7, textTransform: 'none' }}>
-            Duration edits apply to the next run — except ±5 on the playing phase.
+            Length edits apply to the next run — except on the playing phase, which changes right away.
             {sortedButFrozen
               ? ' The deadline order is locked in for this run.'
               : ' You can insert phases at any position; inserting before the current phase will stop the run.'}
@@ -1562,9 +1932,12 @@ export function SequencerPanel() {
             </button>
           )}
 
-          {orderedPhases.map((phase, i) => {
+          {resolvedPhases.map((phase, i) => {
             const isExpanded = expandedEditId === phase.id;
             const timing = plan.timings[i];
+            const fillTitle = phase.fill ? FILL_TITLES[fillNotes.get(phase.id) ?? 'ok'] : '';
+            const editingRowDur = editingDurId === phase.id && editingDurWhere === 'row';
+            const rowEditing = editingLabelId === phase.id || editingRowDur || editingEndId === phase.id;
             const deadlinePassed = phase.deadlineMs !== undefined && isPast(phase.deadlineMs, now);
             const late = timing && !timing.done && timing.lateMs > 0;
             const showMeta = (showTimes && timing && !timing.done) || phase.deadlineMs !== undefined;
@@ -1577,7 +1950,7 @@ export function SequencerPanel() {
                   dragOverIdx === i ? styles.dragOver : '',
                   isExpanded ? styles.phaseRowExpanded : '',
                 ].filter(Boolean).join(' ')}
-                draggable={reorderable}
+                draggable={reorderable && !rowEditing}
                 onDragStart={() => handleDragStart(i)}
                 onDragOver={e => handleDragOver(e, i)}
                 onDrop={() => handleDrop(i)}
@@ -1609,37 +1982,105 @@ export function SequencerPanel() {
 
                 {/* Label, with its clock times and deadline underneath */}
                 <span className={styles.phaseRowMain}>
-                  <span className={styles.phaseRowLabel}>
-                    {phase.label || <span style={{ opacity: 0.35 }}>unnamed</span>}
-                  </span>
+                  {editingLabelId === phase.id ? (
+                    <input
+                      className={styles.rowLabelInput}
+                      value={labelDraft}
+                      placeholder="Phase name…"
+                      onChange={e => setLabelDraft(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') e.currentTarget.blur();
+                        if (e.key === 'Escape') { labelCancelRef.current = true; e.currentTarget.blur(); }
+                      }}
+                      onBlur={() => finishLabelEdit(phase.id)}
+                      autoFocus
+                    />
+                  ) : (
+                    <span
+                      className={[styles.phaseRowLabel, styles.rowEditable].join(' ')}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => startLabelEdit(phase.id, phase.label)}
+                      onKeyDown={e => { if (e.key === 'Enter') startLabelEdit(phase.id, phase.label); }}
+                      title="Click to rename"
+                    >
+                      {phase.label || <span style={{ opacity: 0.35 }}>unnamed</span>}
+                    </span>
+                  )}
                   {showMeta && (
                     <span className={styles.phaseRowMeta}>
                       {showTimes && timing && !timing.done && (
-                        <span className={styles.phaseRowTime}>{formatClockRange(timing.startMs, timing.endMs)}</span>
+                        editingEndId === phase.id ? (
+                          <span className={styles.phaseRowTime}>
+                            {formatClock(timing.startMs)}–
+                            <EndTimeInput
+                              endMs={timing.endMs}
+                              onCommit={v => handleEndCommit(phase.id, v)}
+                              onDone={() => setEditingEndId(null)}
+                              autoFocus
+                            />
+                          </span>
+                        ) : (
+                          <button
+                            className={[styles.phaseRowTime, styles.rowEditable, styles.rowTimeBtn].join(' ')}
+                            onClick={() => setEditingEndId(phase.id)}
+                            title="Click to change when this phase ends"
+                          >
+                            {formatClockRange(timing.startMs, timing.endMs)}
+                          </button>
+                        )
                       )}
                       {phase.deadlineMs !== undefined && (
-                        <span
+                        <button
                           className={[
                             styles.deadlineChip,
+                            styles.rowEditable,
                             late || (deadlinePassed && !timing?.done) ? styles.deadlineLate : styles.deadlineOk,
                           ].join(' ')}
-                          title={`Due ${formatDayClock(phase.deadlineMs, now)}`}
+                          onClick={() => setExpandedEditId(phase.id)}
+                          title={`Due ${formatDayClock(phase.deadlineMs, now)} — click to change`}
                         >
                           ⏰ {dayOffsetOf(phase.deadlineMs, now) === 0 ? formatClock(phase.deadlineMs) : formatDayClock(phase.deadlineMs, now)}
                           {timing?.done ? ' · done'
                             : late ? ` · ${formatSpan(timing.lateMs)} late`
                             : deadlinePassed ? ' · passed'
                             : ' ✓'}
-                        </span>
+                        </button>
                       )}
                     </span>
                   )}
                 </span>
 
-                {/* Duration badge */}
-                <span className={styles.phaseRowDuration}>
-                  {fmtDuration(phase.durationSeconds)}
-                </span>
+                {/* Duration badge — click to type a new length */}
+                {editingRowDur ? (
+                  <input
+                    className={styles.rowDurationInput}
+                    value={editingDurVal}
+                    onChange={e => setEditingDurVal(e.target.value)}
+                    onBlur={() => handleDurCommit(phase.id)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                      if (e.key === 'Escape') { setEditingDurId(null); setEditingDurVal(''); }
+                    }}
+                    autoFocus
+                    placeholder="25, 1h30, fill"
+                    title="Minutes, 1h30m, 1:30 (m:ss) — or “fill” for the time left"
+                  />
+                ) : (
+                  <button
+                    className={[
+                      styles.phaseRowDuration,
+                      styles.rowEditable,
+                      styles.rowDurationBtn,
+                      phase.fill ? styles.fillBadge : '',
+                      fillNotes.get(phase.id) === 'short' ? styles.fillBadgeShort : '',
+                    ].filter(Boolean).join(' ')}
+                    onClick={() => handleDurClick(phase.id, phase.durationSeconds, !!phase.fill, 'row')}
+                    title={phase.fill ? `${fillTitle} — click to set a fixed length` : 'Click to change the length'}
+                  >
+                    {phase.fill ? '↔ ' : ''}{fmtDuration(phase.durationSeconds)}
+                  </button>
+                )}
 
                 {/* Edit toggle */}
                 <button
@@ -1667,14 +2108,11 @@ export function SequencerPanel() {
                   <div className={styles.editorField}>
                     <label className={styles.editorFieldLabel}>Name</label>
                     <input
-                      ref={phase.id === newPhaseId
-                        ? (el) => { if (el) { el.focus(); setNewPhaseId(null); } }
-                        : undefined}
                       className={styles.editorInput}
                       value={phase.label}
                       placeholder="Phase name…"
                       onChange={e => handleLabelChange(phase.id, e.target.value)}
-                      autoFocus={phase.id !== newPhaseId}
+                      autoFocus
                     />
                   </div>
 
@@ -1688,7 +2126,7 @@ export function SequencerPanel() {
                         title="−5 min"
                       >−5m</button>
 
-                      {editingDurId === phase.id ? (
+                      {editingDurId === phase.id && editingDurWhere === 'editor' ? (
                         <input
                           className={styles.editorDurationInput}
                           value={editingDurVal}
@@ -1699,15 +2137,15 @@ export function SequencerPanel() {
                             if (e.key === 'Escape') { setEditingDurId(null); setEditingDurVal(''); }
                           }}
                           autoFocus
-                          placeholder="e.g. 25 or 1:30"
+                          placeholder="25, 1h30 or fill"
                         />
                       ) : (
                         <span
                           className={styles.editorDurationBadge}
-                          onClick={() => handleDurClick(phase.id, phase.durationSeconds)}
-                          title="Click to type a duration"
+                          onClick={() => handleDurClick(phase.id, phase.durationSeconds, !!phase.fill, 'editor')}
+                          title={phase.fill ? fillTitle : 'Click to type a duration'}
                         >
-                          {fmtDuration(phase.durationSeconds)}
+                          {phase.fill ? `↔ fills ${fmtDuration(phase.durationSeconds)}` : fmtDuration(phase.durationSeconds)}
                         </span>
                       )}
 
@@ -1717,7 +2155,33 @@ export function SequencerPanel() {
                         title="+5 min"
                       >+5m</button>
                     </div>
+                    <div className={styles.deadlineRow}>
+                      <button
+                        className={[styles.saveBtn, phase.fill ? styles.saveBtnActive : ''].filter(Boolean).join(' ')}
+                        onClick={() => handleToggleFill(phase.id)}
+                        aria-pressed={!!phase.fill}
+                        title={phase.fill
+                          ? 'Fills the time left — click to keep this length instead'
+                          : 'Take whatever time is left before Finish by (or this phase’s due time)'}
+                      >
+                        ↔ Fill time left
+                      </button>
+                      {phase.fill && fillNotes.get(phase.id) && (
+                        <span className={styles.fillNote}>{FILL_TITLES[fillNotes.get(phase.id)!].replace(/^Fills the time left — /, '')}</span>
+                      )}
+                    </div>
                   </div>
+
+                  {/* End time */}
+                  {timing && !timing.done && (
+                    <div className={styles.editorField}>
+                      <label className={styles.editorFieldLabel}>Ends at</label>
+                      <div className={styles.deadlineRow}>
+                        <span className={styles.phaseRowTime}>starts {formatClock(timing.startMs)} →</span>
+                        <EndTimeInput endMs={timing.endMs} onCommit={v => handleEndCommit(phase.id, v)} />
+                      </div>
+                    </div>
+                  )}
 
                   {/* Type */}
                   <div className={styles.editorField}>

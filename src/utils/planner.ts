@@ -174,6 +174,69 @@ export function sortByDeadline<T extends PlanPhase>(phases: T[]): T[] {
   return out;
 }
 
+// ── Fill phases ──────────────────────────────────────────────────────────────
+
+/** Length a fill phase gets when nothing tells it where to end. */
+export const FILL_DEFAULT_SECONDS = 25 * 60;
+const FILL_MIN_SECONDS = 60;
+const FILL_MAX_SECONDS = 7200;
+
+/** Why a fill phase didn't get exactly "the time left". */
+export type FillNote = 'open' | 'short' | 'capped';
+
+/**
+ * Give every fill phase (a task entered without a length) its share of the
+ * time left. A fill phase with its own deadline runs up to that deadline; the
+ * rest share whatever is left before the next such deadline, or before the
+ * finish-by time at the end. With no end to fill towards, a fill phase gets
+ * FILL_DEFAULT_SECONDS and is noted as 'open'.
+ *
+ * Shares are whole minutes, so a filled plan ends up to a minute early rather
+ * than a few seconds late, and the numbers don't change on every clock tick.
+ */
+export function resolveFill<T extends PlanPhase & { fill?: boolean }>(
+  phases: T[],
+  mode: PlanMode,
+  anchorMs: number | null,
+  now: number,
+): { phases: T[]; notes: Map<string, FillNote> } {
+  const notes = new Map<string, FillNote>();
+  if (!phases.some(p => p.fill)) return { phases, notes };
+
+  const out = phases.map(p => (p.fill ? { ...p } : p));
+  const finishMs = mode === 'finish' ? anchorMs : null;
+  let segStart = mode === 'start' && anchorMs !== null ? anchorMs : now;
+
+  const fillSegment = (endMs: number | null, idxs: number[]) => {
+    const fills = idxs.filter(i => out[i].fill);
+    if (fills.length > 0) {
+      if (endMs === null) {
+        for (const i of fills) { out[i].durationSeconds = FILL_DEFAULT_SECONDS; notes.set(out[i].id, 'open'); }
+      } else {
+        const fixed = idxs.filter(i => !out[i].fill).reduce((a, i) => a + out[i].durationSeconds, 0);
+        const share = ((endMs - segStart) / 1000 - fixed) / fills.length;
+        const minutes = Math.floor(share / 60) * 60;
+        const secs = Math.min(FILL_MAX_SECONDS, Math.max(FILL_MIN_SECONDS, minutes));
+        for (const i of fills) {
+          out[i].durationSeconds = secs;
+          if (share < FILL_MIN_SECONDS) notes.set(out[i].id, 'short');
+          else if (minutes > FILL_MAX_SECONDS) notes.set(out[i].id, 'capped');
+        }
+      }
+    }
+    segStart += idxs.reduce((a, i) => a + out[i].durationSeconds, 0) * 1000;
+  };
+
+  let seg: number[] = [];
+  out.forEach((p, i) => {
+    seg.push(i);
+    if (p.fill && p.deadlineMs !== undefined) { fillSegment(p.deadlineMs, seg); seg = []; }
+  });
+  fillSegment(finishMs, seg);
+
+  return { phases: out, notes };
+}
+
 // ── Plan ─────────────────────────────────────────────────────────────────────
 
 export interface PhaseTiming {

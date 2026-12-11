@@ -1040,11 +1040,13 @@
 
 .deadlineChip {
   font-size: 10px;
+  font-family: inherit;
   padding: 0 6px;
   border-radius: 8px;
   border: 1px solid;
   overflow: hidden;
   text-overflow: ellipsis;
+  cursor: pointer;
 }
 
 .deadlineOk {
@@ -1064,4 +1066,79 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* ── Click-to-edit bits on a phase row ── */
+.rowEditable {
+  cursor: text;
+  border-radius: 4px;
+  transition: background 0.15s, color 0.15s;
+}
+.rowEditable:hover {
+  background: rgba(147, 51, 234, 0.12);
+  color: rgba(207, 245, 255, 1);
+}
+.rowEditable:focus-visible {
+  outline: 1px solid rgba(147, 51, 234, 0.7);
+}
+.deadlineChip.rowEditable { cursor: pointer; }
+
+.rowTimeBtn,
+.rowDurationBtn {
+  background: none;
+  border: none;
+  padding: 0 3px;
+  margin: 0 -3px;
+  text-align: left;
+}
+
+.rowLabelInput,
+.rowDurationInput {
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(147, 51, 234, 0.6);
+  border-radius: 4px;
+  color: rgba(207, 245, 255, 0.95);
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(147, 51, 234, 0.12);
+  min-width: 0;
+}
+.rowLabelInput {
+  font-size: 12px;
+  font-family: inherit;
+  padding: 1px 5px;
+  width: 100%;
+}
+.rowDurationInput {
+  font-size: 10px;
+  font-family: monospace;
+  padding: 1px 4px;
+  width: 64px;
+  flex-shrink: 0;
+  text-align: right;
+}
+.rowLabelInput::placeholder,
+.rowDurationInput::placeholder { color: rgba(255, 255, 255, 0.25); }
+
+.endTimeInput {
+  font-size: 10px;
+  font-family: monospace;
+  color: rgba(0, 240, 255, 0.9);
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(0, 240, 255, 0.4);
+  border-radius: 4px;
+  padding: 0 3px;
+  outline: none;
+  color-scheme: dark;
+}
+.phaseEditor .endTimeInput {
+  font-size: 12px;
+  padding: 3px 6px;
+}
+
+/* ── Fill phases (take the time left) ── */
+.fillBadge { color: rgba(0, 240, 255, 0.75); }
+.fillBadgeShort { color: rgba(252, 165, 165, 0.95); }
+.fillNote {
+  font-size: 11px;
+  color: rgba(207, 245, 255, 0.5);
 }

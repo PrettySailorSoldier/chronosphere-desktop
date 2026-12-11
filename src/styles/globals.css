@@ -1396,3 +1396,13 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   color: #ef4444;
   background: rgba(239, 68, 68, 0.12);
 }
+
+/* ─── When a running timer / sequence ends ─── */
+.end-times {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 12px;
+  font-size: 11px; font-family: monospace;
+  color: rgba(0, 240, 255, 0.75);
+  margin: -2px 0 8px;
+}
+.end-times--paused { color: rgba(207, 245, 255, 0.45); }
+.end-times-note { font-style: italic; opacity: 0.8; }

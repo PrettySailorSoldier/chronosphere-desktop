@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { clockOnDay, dayOffsetOf } from '../utils/planner';
 import styles from './SequencerPanel.module.css';
 
@@ -29,12 +30,17 @@ export function ClockTimeInput({ valueMs, now, onChange, onCommit, disabled, tit
   const value = valueMs !== null ? new Date(valueMs) : null;
   const offset = valueMs !== null ? dayOffsetOf(valueMs, now) : 0;
   const timeValue = value ? `${pad(value.getHours())}:${pad(value.getMinutes())}` : '';
+  // What's in the box while it's being typed in. Retyping a segment empties the
+  // value for a moment; that mustn't clear the time (and lose its day) — clearing
+  // is the caller's explicit "clear" button.
+  const [draft, setDraft] = useState<string | null>(null);
 
   const offsets = [0, 1, 2, 3, 4, 5, 6];
   if (!offsets.includes(offset)) offsets.unshift(offset); // a stale date stays visible until changed
 
   const handleTime = (raw: string) => {
-    if (!raw) { onChange(null); return; }
+    setDraft(raw);
+    if (!raw) return;
     const [h, m] = raw.split(':').map(Number);
     if (Number.isNaN(h) || Number.isNaN(m)) return;
     onChange(clockOnDay(h * 60 + m, now, offset));
@@ -52,10 +58,10 @@ export function ClockTimeInput({ valueMs, now, onChange, onCommit, disabled, tit
       <input
         type="time"
         className={styles.clockInputTime}
-        value={timeValue}
+        value={draft ?? timeValue}
         disabled={disabled}
         onChange={e => handleTime(e.target.value)}
-        onBlur={() => { if (valueMs !== null) onCommit?.(valueMs); }}
+        onBlur={() => { setDraft(null); if (valueMs !== null) onCommit?.(valueMs); }}
         onKeyDown={e => { if (e.key === 'Enter' && valueMs !== null) onCommit?.(valueMs); }}
       />
       <select

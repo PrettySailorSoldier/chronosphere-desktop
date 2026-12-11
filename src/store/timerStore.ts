@@ -41,6 +41,10 @@ export interface RustTimerState {
   sequence_id?: string;
   sequence_step?: number;
   sequence_total_steps?: number;
+  /** Seconds in the steps after this one (this pass) — for "sequence ends at". */
+  sequence_after_seconds?: number;
+  /** The sequence starts over after its last step. */
+  sequence_loops?: boolean;
   /** Set when the phase ended via Skip rather than by running out of time. */
   skipped: boolean;
   /** Work or rest — decides whether a completion counts toward focus stats. */
@@ -65,6 +69,8 @@ export interface CustomStep {
   type?: PhaseType;
   /** Deadline as a time of day, "HH:MM" 24h ("24:00" = midnight tonight). The day is picked when loaded. */
   by?: string;
+  /** Sequencer "fill" phase: takes the time left when loaded there. `seconds` is its length when saved. */
+  fill?: boolean;
 }
 
 export type PhaseType = 'work' | 'break' | 'transition';

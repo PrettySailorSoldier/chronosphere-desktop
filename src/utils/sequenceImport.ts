@@ -1,5 +1,5 @@
 import type { PhaseType } from '../store/timerStore';
-import { CLOCK_TIME_SRC, PlanMode, clockToText, parseClockTime, splitIntoRounds } from './planner';
+import { CLOCK_TIME_SRC, FILL_DEFAULT_SECONDS, PlanMode, clockToText, parseClockTime, splitIntoRounds } from './planner';
 
 /**
  * Turns a pasted list (or a .txt / .csv / .json file) into sequencer phases,
@@ -16,6 +16,8 @@ import { CLOCK_TIME_SRC, PlanMode, clockToText, parseClockTime, splitIntoRounds 
  *   - Focus 25m x4           ← bullets are ignored; "x4" repeats the line
  *   Lunch 1h [break]         ← [work] / [break] / [transition] sets the type
  *   Homework 2h by 11:59pm   ← "by" / "due" / "@" sets a deadline for that phase
+ *   Fortnite                 ← no length: it fills whatever time is left (see resolveFill)
+ *   Fortnite by 3am          ← …running up to its own deadline
  *   Essay 2h pomodoro 50/10  ← split into work rounds with breaks (25/5 if no numbers)
  *   finish by 11:59pm        ← plan the whole sequence backwards from a time
  *   start at 7pm             ← …or forwards from one ("start now" is the default)
@@ -32,6 +34,8 @@ export interface ImportedPhase {
   type: PhaseType;
   /** Deadline as minutes after midnight (1440 = midnight tonight). Which day is decided on load. */
   by?: number;
+  /** Entered without a length — takes the time left. `durationSeconds` is only a placeholder. */
+  fill?: boolean;
 }
 
 export interface ImportedPlan {
@@ -156,6 +160,11 @@ export function parsePhaseLine(raw: string): LineResult {
     const t = typeFromWord(m[1]);
     if (t) { type = t; line = line.replace(m[0], ' '); break; }
   }
+  // "[fill]" — take the time left even though the label ends in a number ("Chapter 3 [fill]").
+  let fillTag = false;
+  const ft = line.match(/[[(]\s*fill\s*[\])]/i);
+  if (ft) { fillTag = true; line = line.replace(ft[0], ' '); }
+
   // Deadline: "by 11:59pm", "due 5pm", "due by noon", "@ 23:59".
   let by: number | undefined;
   const dl = line.match(DEADLINE_RE);
@@ -191,7 +200,9 @@ export function parsePhaseLine(raw: string): LineResult {
   let seconds: number | null = null;
 
   const fields = line.split(/\s*(?:[,\t|;]|\s[-–—]\s)\s*/).filter(f => f.length > 0);
-  if (fields.length > 1) {
+  if (fillTag) {
+    label = fields.join(' ');
+  } else if (fields.length > 1) {
     // Column form: whichever field is a duration is the duration, a lone type
     // word is the type, and whatever is left is the label.
     const rest: string[] = [];
@@ -211,9 +222,15 @@ export function parsePhaseLine(raw: string): LineResult {
     const start = line.match(DURATION_AT_START);
     if (end) { label = end[1]; seconds = parseDurationText(end[2]); }
     else if (start) { seconds = parseDurationText(start[1]); label = start[2]; }
+    else label = line;
   }
 
-  if (seconds === null || seconds <= 0) {
+  // No length at all: a fill phase that takes whatever time is left.
+  const fill = fillTag || seconds === null;
+  if (fill) {
+    if (!label && !type && by === undefined) return { ok: false, error: `no duration found in "${raw.trim()}"` };
+    if (rounds) return { ok: false, error: `"${raw.trim()}" needs a length to split into rounds` };
+  } else if (seconds! <= 0) {
     return { ok: false, error: `no duration found in "${raw.trim()}"` };
   }
 
@@ -223,8 +240,9 @@ export function parsePhaseLine(raw: string): LineResult {
   const finalType: PhaseType = type ?? guessType(label);
   let note: string | undefined;
   // A task being split into rounds may be longer than one phase is allowed to be.
-  const clamped = rounds ? Math.max(MIN_PHASE_SECONDS, seconds) : Math.min(MAX_PHASE_SECONDS, Math.max(MIN_PHASE_SECONDS, seconds));
-  if (clamped !== seconds) {
+  const clamped = fill ? FILL_DEFAULT_SECONDS
+    : rounds ? Math.max(MIN_PHASE_SECONDS, seconds!) : Math.min(MAX_PHASE_SECONDS, Math.max(MIN_PHASE_SECONDS, seconds!));
+  if (!fill && clamped !== seconds) {
     note = `"${raw.trim()}" adjusted to ${formatDurationText(clamped)} (phases must be 30s–2h)`;
   }
   if (repeat < 1 || repeat > MAX_REPEAT) {
@@ -233,7 +251,13 @@ export function parsePhaseLine(raw: string): LineResult {
 
   return {
     ok: true,
-    phase: { label: label || DEFAULT_LABEL[finalType], durationSeconds: clamped, type: finalType, ...(by !== undefined ? { by } : {}) },
+    phase: {
+      label: label || DEFAULT_LABEL[finalType],
+      durationSeconds: clamped,
+      type: finalType,
+      ...(by !== undefined ? { by } : {}),
+      ...(fill ? { fill: true } : {}),
+    },
     repeat,
     note,
     rounds,
@@ -278,11 +302,14 @@ function parseText(text: string): ImportResult {
     }
     if (/^loop\s*[:=]?\s*(?:off|no|false)$/i.test(line)) { current.loop = false; return; }
 
+    // A spreadsheet's column-header row ("Label, Minutes, Type") isn't a task to fill.
+    const columns = line.split(/\s*[,\t|;]\s*/);
+    if (columns.length > 1 && !/\d/.test(line)
+      && columns.some(c => /^(?:duration|minutes?|mins?|time|length|seconds?|secs?)$/i.test(c))) return;
+
     const r = parsePhaseLine(line);
     if (!r.ok) {
-      // A spreadsheet's column-header row ("Label, Minutes, Type") isn't a mistake.
-      const isHeaderRow = !/\d/.test(line) && /\b(duration|minutes?|mins?|time|length|seconds?)\b/i.test(line);
-      if (!isHeaderRow) problems.push(`Line ${lineNo}: ${r.error}`);
+      problems.push(`Line ${lineNo}: ${r.error}`);
       return;
     }
     if (r.note) problems.push(`Line ${lineNo}: ${r.note}`);
@@ -323,19 +350,24 @@ function phaseFromJson(step: unknown, where: string, problems: string[]): Import
   else if (typeof o.duration === 'number') seconds = o.duration * 60;
   else if (typeof o.duration === 'string') seconds = parseDurationText(o.duration);
 
+  const rawType = typeof o.type === 'string' ? typeFromWord(o.type) : null;
+  const type = rawType ?? guessType(label);
+  const rawBy = typeof o.by === 'string' ? o.by : typeof o.deadline === 'string' ? o.deadline : undefined;
+  const by = rawBy !== undefined ? parseClockTime(rawBy) : null;
+  if (rawBy !== undefined && by === null) problems.push(`${where}: couldn't read the deadline "${rawBy}"`);
+
+  // No length (or "fill": true / "duration": "fill") — takes the time left.
+  if (o.fill === true || o.duration === 'fill' || (seconds === null && label.trim())) {
+    return [{ label: label.trim() || DEFAULT_LABEL[type], durationSeconds: FILL_DEFAULT_SECONDS, type, fill: true, ...(by !== null ? { by } : {}) }];
+  }
   if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
     problems.push(`${where}: no usable duration`);
     return [];
   }
-  const rawType = typeof o.type === 'string' ? typeFromWord(o.type) : null;
-  const type = rawType ?? guessType(label);
   const clamped = Math.min(MAX_PHASE_SECONDS, Math.max(MIN_PHASE_SECONDS, Math.round(seconds)));
   if (clamped !== Math.round(seconds)) {
     problems.push(`${where}: adjusted to ${formatDurationText(clamped)} (phases must be 30s–2h)`);
   }
-  const rawBy = typeof o.by === 'string' ? o.by : typeof o.deadline === 'string' ? o.deadline : undefined;
-  const by = rawBy !== undefined ? parseClockTime(rawBy) : null;
-  if (rawBy !== undefined && by === null) problems.push(`${where}: couldn't read the deadline "${rawBy}"`);
   return [{ label: label.trim() || DEFAULT_LABEL[type], durationSeconds: clamped, type, ...(by !== null ? { by } : {}) }];
 }
 
@@ -413,7 +445,14 @@ export function sequenceToText(seq: ImportedSequence): string {
     // Only spell the type out when the label alone would guess wrong.
     const tag = guessType(label) === p.type ? '' : ` [${p.type}]`;
     const by = p.by !== undefined ? ` by ${clockToText(p.by)}` : '';
-    lines.push(`${label} ${formatDurationText(p.durationSeconds)}${by}${tag}`);
+    if (p.fill) {
+      // A bare label reads back as a fill phase — unless it ends in something that looks like a length.
+      const plain = parsePhaseLine(label);
+      const fillTag = plain.ok && plain.phase.fill ? '' : ' [fill]';
+      lines.push(`${label}${by}${tag}${fillTag}`);
+    } else {
+      lines.push(`${label} ${formatDurationText(p.durationSeconds)}${by}${tag}`);
+    }
   }
   return lines.join('\n') + '\n';
 }

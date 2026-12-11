@@ -97,6 +97,8 @@ fn timer_for_current_step(sequence: &Sequence, start_paused: bool) -> Option<Tim
             sequence.id.clone(),
             sequence.current_step,
             sequence.total_steps(),
+            sequence.seconds_after_current(),
+            sequence.loop_enabled,
         )
         .with_kind(step.kind),
     )
@@ -303,15 +305,23 @@ fn cmd_extend_timer(
 fn cmd_set_sequence_loop(
     id: String,
     loop_enabled: bool,
+    timer_state: State<SharedTimerState>,
     sequence_state: State<SharedSequenceState>,
 ) -> bool {
-    match lock_or_recover(&sequence_state).get_mut(&id) {
+    let found = match lock_or_recover(&sequence_state).get_mut(&id) {
         Some(sequence) => {
             sequence.loop_enabled = loop_enabled;
             true
         }
         None => false,
+    };
+    // Keep the step in flight in agreement, so "sequence ends at" reflects it.
+    if found {
+        if let Some(timer) = lock_or_recover(&timer_state).get_mut(&id) {
+            timer.sequence_loops = Some(loop_enabled);
+        }
     }
+    found
 }
 
 /// Mirror the live countdown into the tray tooltip, so it can be read without
