@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { SOUND_MAP, SOUND_LABELS } from '../utils/constants';
 import { useTimerStore, TimerPhase } from '../store/timerStore';
+import { EndTimes } from './EndTimes';
 
 interface Props {
   totalSeconds: number;
@@ -17,6 +18,9 @@ interface Props {
   /** Zero-based step index and step count, shown as "Step 2 of 6". */
   sequenceStep?: number;
   sequenceTotalSteps?: number;
+  /** Seconds left in the sequence after this step, and whether it loops — for "all done at". */
+  sequenceAfterSeconds?: number;
+  sequenceLoops?: boolean;
   onPause: () => void;
   onSkip: () => void;
   onDelete: () => void;
@@ -48,7 +52,8 @@ const PHASE_LABELS: Record<TimerPhase, string> = {
 
 export const TimerCard: React.FC<Props> = ({
   id, name, totalSeconds, remainingSeconds, isRunning, soundType = 'chime',
-  phase, isSequenceStep = false, sequenceStep, sequenceTotalSteps, onPause, onSkip, onDelete,
+  phase, isSequenceStep = false, sequenceStep, sequenceTotalSteps, sequenceAfterSeconds, sequenceLoops,
+  onPause, onSkip, onDelete,
 }) => {
   const customSounds = useTimerStore((s) => s.customSounds);
   const { updateTimerSound, extendTimer, showToast } = useTimerStore(
@@ -108,6 +113,15 @@ export const TimerCard: React.FC<Props> = ({
         </svg>
         <div className="timer-display-overlay" aria-live="off">{formatTime(remainingSeconds)}</div>
       </div>
+
+      {!isDone && (
+        <EndTimes
+          remainingSeconds={remainingSeconds}
+          afterSeconds={isSequenceStep ? sequenceAfterSeconds ?? 0 : undefined}
+          loops={sequenceLoops}
+          paused={phase === 'Paused'}
+        />
+      )}
 
       {/* ── Sound row ── */}
       <div className="timer-sound-row">

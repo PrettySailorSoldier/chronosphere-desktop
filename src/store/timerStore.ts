@@ -41,6 +41,10 @@ export interface RustTimerState {
   sequence_id?: string;
   sequence_step?: number;
   sequence_total_steps?: number;
+  /** Seconds in the steps after this one (this pass) — for "sequence ends at". */
+  sequence_after_seconds?: number;
+  /** The sequence starts over after its last step. */
+  sequence_loops?: boolean;
   /** Set when the phase ended via Skip rather than by running out of time. */
   skipped: boolean;
   /** Work or rest — decides whether a completion counts toward focus stats. */
@@ -63,6 +67,10 @@ export interface CustomStep {
   sound?: string;
   /** Sequencer colour/tone category, kept so a saved sequence reloads as it was built. */
   type?: PhaseType;
+  /** Deadline as a time of day, "HH:MM" 24h ("24:00" = midnight tonight). The day is picked when loaded. */
+  by?: string;
+  /** Sequencer "fill" phase: takes the time left when loaded there. `seconds` is its length when saved. */
+  fill?: boolean;
 }
 
 export type PhaseType = 'work' | 'break' | 'transition';
@@ -137,6 +145,10 @@ export interface Sequence {
   name: string;
   steps: SequenceStep[];
   loop: boolean;
+  /** Real-clock plan from the sequencer: start now, start at a time, or finish by a time ("HH:MM"). */
+  plan?: { mode: 'now' | 'start' | 'finish'; time?: string };
+  /** Run work phases in deadline order. */
+  sortByDeadline?: boolean;
 }
 
 export interface Settings {
@@ -368,7 +380,7 @@ function crossedWarningMark(prev: RustTimerState | null, next: RustTimerState): 
 }
 
 /** Send a desktop notification, asking for permission the first time. */
-async function notify(title: string, body: string): Promise<void> {
+export async function notify(title: string, body: string): Promise<void> {
   try {
     let granted = await isPermissionGranted();
     if (!granted) {

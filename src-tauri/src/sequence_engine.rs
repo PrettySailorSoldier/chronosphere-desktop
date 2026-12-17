@@ -59,6 +59,14 @@ impl Sequence {
         self.steps.len()
     }
 
+    /// Seconds in the steps after the current one, up to the end of this pass.
+    pub fn seconds_after_current(&self) -> u32 {
+        self.steps
+            .iter()
+            .skip(self.current_step + 1)
+            .fold(0u32, |acc, s| acc.saturating_add(s.seconds))
+    }
+
     /// Advance to the next step. Returns false when the sequence is finished.
     pub fn advance(&mut self) -> bool {
         let next = self.current_step + 1;
@@ -96,6 +104,14 @@ mod tests {
             loop_enabled,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn counts_seconds_after_current_step() {
+        let mut s = seq(true);
+        assert_eq!(s.seconds_after_current(), 300);
+        assert!(s.advance());
+        assert_eq!(s.seconds_after_current(), 0);
     }
 
     #[test]

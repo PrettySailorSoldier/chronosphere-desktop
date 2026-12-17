@@ -48,6 +48,13 @@ pub struct TimerState {
     pub sequence_id: Option<String>,
     pub sequence_step: Option<usize>,
     pub sequence_total_steps: Option<usize>,
+    /// Total length of the steps still to come after this one (this pass), so
+    /// the UI can say when the whole sequence ends.
+    #[serde(default)]
+    pub sequence_after_seconds: Option<u32>,
+    /// Whether the sequence starts over after its last step.
+    #[serde(default)]
+    pub sequence_loops: Option<bool>,
     /// True when this phase ended because the user skipped it rather than because
     /// it ran out of time. The frontend uses this to avoid logging skipped phases
     /// as completed work and to stay quiet instead of playing the completion tone.
@@ -85,6 +92,8 @@ impl TimerState {
             sequence_id: None,
             sequence_step: None,
             sequence_total_steps: None,
+            sequence_after_seconds: None,
+            sequence_loops: None,
             skipped: false,
             kind: TimerKind::Focus,
             ends_at_ms: None,
@@ -95,10 +104,19 @@ impl TimerState {
         timer
     }
 
-    pub fn with_sequence(mut self, id: String, step: usize, total_steps: usize) -> Self {
+    pub fn with_sequence(
+        mut self,
+        id: String,
+        step: usize,
+        total_steps: usize,
+        after_seconds: u32,
+        loops: bool,
+    ) -> Self {
         self.sequence_id = Some(id);
         self.sequence_step = Some(step);
         self.sequence_total_steps = Some(total_steps);
+        self.sequence_after_seconds = Some(after_seconds);
+        self.sequence_loops = Some(loops);
         self
     }
 

@@ -469,6 +469,8 @@ function App() {
                     isSequenceStep={Boolean(t.sequence_id)}
                     sequenceStep={t.sequence_step}
                     sequenceTotalSteps={t.sequence_total_steps}
+                    sequenceAfterSeconds={t.sequence_after_seconds}
+                    sequenceLoops={t.sequence_loops}
                     onPause={() => handlePauseResume(id)}
                     onSkip={() => handleSkip(id)}
                     onDelete={() => handleStop(id)}
